@@ -84,7 +84,12 @@ jobs:
               tar xjf zynaddsubfx-3.0.3-bluegreen-theme.tar.bz2 -C work/zyn-unpack
               mv work/zyn-unpack/zynaddsubfx-3.0.3 source/zynaddsubfx
             else
-              git clone --recursive "${{ github.event.inputs.zyn_repo || 'https://github.com/zynaddsubfx/zynaddsubfx.git' }}" source/zynaddsubfx
+              ZYN_URL="${{ github.event.inputs.zyn_repo || 'https://github.com/zynaddsubfx/zynaddsubfx.git' }}"
+              if [ "$ZYN_URL" = "https://github.com/zynaddsubfx/zynaddsubfx.git" ]; then
+                git clone --branch 3.0.3 --depth 1 --recursive "$ZYN_URL" source/zynaddsubfx
+              else
+                git clone --recursive "$ZYN_URL" source/zynaddsubfx
+              fi
             fi
           else
             (cd source/zynaddsubfx && git submodule update --init --recursive || true)

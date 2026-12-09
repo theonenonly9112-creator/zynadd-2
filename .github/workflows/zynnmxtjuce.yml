@@ -147,8 +147,10 @@ jobs:
         run: |
           set -e
           mkdir -p source
-          if [ -f "zynaddsubfx-3.0.3-bluegreen-theme.tar.bz2" ]; then
-            tar xjf zynaddsubfx-3.0.3-bluegreen-theme.tar.bz2
+          TARBALL=$(find . -maxdepth 1 -name "zynaddsubfx-3.0.3*.tar.bz2" | head -n 1)
+          if [ -n "$TARBALL" ] && [ -f "$TARBALL" ]; then
+            echo "Using tarball: $TARBALL"
+            tar xjf "$TARBALL"
             rm -rf source/zynaddsubfx
             mv zynaddsubfx-3.0.3 source/zynaddsubfx
           else
@@ -2100,6 +2102,7 @@ jobs:
           mkdir -p work/build-zyn-core
           cd work/build-zyn-core
           cmake ../../source/zynaddsubfx -G Ninja \
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
             -DCMAKE_BUILD_TYPE=Release \
             -DDISABLE_GUI=ON \
             -DGuiModule=off \
@@ -3256,6 +3259,7 @@ jobs:
           set -e
           mkdir -p work/build-zynnm-juce
           cmake -S source/zynnm-juce -B work/build-zynnm-juce -G Ninja \
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_C_FLAGS="${CORE2_FLAGS} -Wno-macro-redefined" \
             -DCMAKE_CXX_FLAGS="${CORE2_FLAGS} -Wno-macro-redefined -Wno-deprecated-declarations" \

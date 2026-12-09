@@ -2138,9 +2138,9 @@ jobs:
           )
 
           target_link_libraries(ZYNNM_XT PRIVATE
-              "${ZYN_BIN_DIR}/src/libzynaddsubfx_core.a"
-              "${ZYN_BIN_DIR}/rtosc/src/librtosc.a"
-              "${ZYN_BIN_DIR}/rtosc/src/cpp/librtosc-cpp.a"
+              "${ZYN_CORE_LIB}"
+              "${RTOSC_LIB}"
+              "${RTOSC_CPP_LIB}"
               "${PREFIX_PATH}/lib/libfftw3.a"
               "${PREFIX_PATH}/lib/libmxml.a"
               "${PREFIX_PATH}/lib/liblo.a"
@@ -2919,6 +2919,10 @@ jobs:
       - name: Build 32-bit ZYNNM XT JUCE 6 (Standalone & VST3)
         run: |
           set -e
+          ZYN_CORE_LIB=$(find "${{ github.workspace }}/work/build-zyn-core" -name "libzynaddsubfx_core.a" | head -n 1)
+          RTOSC_LIB=$(find "${{ github.workspace }}/work/build-zyn-core" -name "librtosc.a" | head -n 1)
+          RTOSC_CPP_LIB=$(find "${{ github.workspace }}/work/build-zyn-core" -name "librtosc-cpp.a" | head -n 1)
+          test -n "$ZYN_CORE_LIB" && test -n "$RTOSC_LIB" && test -n "$RTOSC_CPP_LIB"
           # GCC 13 compatibility for JUCE 6.1.6 (missing transitive <utility> / <cstdint> includes)
           python3 - <<PYEOF
           from pathlib import Path
@@ -2943,6 +2947,9 @@ jobs:
             -DJUCE_DIR="${JUCE_DIR}" \
             -DZYN_SRC_DIR="${{ github.workspace }}/source/zynaddsubfx" \
             -DZYN_BIN_DIR="${{ github.workspace }}/work/build-zyn-core" \
+            -DZYN_CORE_LIB="$ZYN_CORE_LIB" \
+            -DRTOSC_LIB="$RTOSC_LIB" \
+            -DRTOSC_CPP_LIB="$RTOSC_CPP_LIB" \
             -DPREFIX_PATH="${PREFIX_PATH}" \
             -DCMAKE_C_FLAGS="${CORE2_FLAGS}" \
             -DCMAKE_CXX_FLAGS="-include cstdint -include utility ${CORE2_FLAGS}" \

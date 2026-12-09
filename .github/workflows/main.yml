@@ -24,7 +24,10 @@ env:
   CC: i686-w64-mingw32-gcc
   CXX: i686-w64-mingw32-g++
   AR: i686-w64-mingw32-ar
-  LD: i686-w64-mingw32-gcc
+  LD: i686-w64-mingw32-ld
+  RANLIB: i686-w64-mingw32-ranlib
+  NM: i686-w64-mingw32-nm
+  STRIP: i686-w64-mingw32-strip
   CCLD: i686-w64-mingw32-gcc
   WINDRES: i686-w64-mingw32-windres
   # Intel Core 2 Duo E7200 (Penryn: SSE2/SSE3/SSSE3/SSE4.1, no AVX) + Windows 7 (0x0601) 32-bit ABI
@@ -92,7 +95,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ env.PREFIX_PATH }}
-          key: win32-core2-deps-v2-${{ hashFiles('.github/workflows/*.yml') }}
+          key: win32-core2-deps-v3-${{ hashFiles('.github/workflows/*.yml') }}
 
       - name: Build 32-bit Core2 Static Dependencies (zlib, mxml, fftw3f, liblo, portaudio)
         if: steps.cache-deps.outputs.cache-hit != 'true'
@@ -148,7 +151,7 @@ jobs:
           (
             cd liblo-0.32
             CFLAGS="${CORE2_FLAGS} -Wno-error=implicit-function-declaration -Wno-error=int-conversion" \
-              LDFLAGS="-m32" LIBS="-lws2_32 -liphlpapi" ./configure \
+              LD=${HOST}-ld AR=${HOST}-ar RANLIB=${HOST}-ranlib LDFLAGS="-m32" LIBS="-lws2_32 -liphlpapi" ./configure \
               --host=${HOST} --prefix="${PREFIX_PATH}" --disable-shared --enable-static --disable-tests --disable-examples --disable-tools
             make -j$(nproc) && make install
           )

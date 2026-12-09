@@ -58,6 +58,7 @@ jobs:
       - name: Prepare Source Trees
         run: |
           set -e
+          git config --global url."https://".insteadOf git://
           mkdir -p source
 
           # 1. mruby-zest-build (must have populated submodules like mruby/ and deps/libuv/)

@@ -2042,7 +2042,7 @@ jobs:
               sub1(oc, "    base_func func = getBaseFunction(Pcurrentbasefunc);\n",
                    "    base_func func = (Pcurrentbasefunc == ZYNNM_TABLE_FUNC) ? NULL : getBaseFunction(Pcurrentbasefunc);\n    const float tablepos = Pbasefuncpar / 127.0f;\n")
               sub1(oc, "        if(func)\n            smps[i] = func(t, par);\n        else if (Pcurrentbasefunc == 0)",
-                   "        if(Pcurrentbasefunc == ZYNNM_TABLE_FUNC)\n            smps[i] = wt ? zynWtSample(wt, t, tablepos, currentOscilSize)\n                         : -sinf(2.0f * PI * i / currentOscilSize);\n        else if(func)\n            smps[i] = func(t, par);\n        else if (Pcurrentbasefunc == 0)")
+                   "        if(Pcurrentbasefunc == ZYNNM_TABLE_FUNC)\n            smps[i] = wt ? zynWtSample(wt, t, tablepos, synth.oscilsize)\n                         : -sinf(2.0f * PI * i / currentOscilSize);\n        else if(func)\n            smps[i] = func(t, par);\n        else if (Pcurrentbasefunc == 0)")
               sub1(oc, "    COPY(Pcurrentbasefunc);\n    COPY(Pbasefuncpar);\n",
                    "    COPY(Pcurrentbasefunc);\n    COPY(Pbasefuncpar);\n    memcpy(this->Pwavetable, o.Pwavetable, sizeof(Pwavetable));\n    this->wt = o.wt;\n")
               sub1(oc, '    xml.addpar("base_function_par", Pbasefuncpar);\n',

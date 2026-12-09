@@ -101,7 +101,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ env.PREFIX_PATH }}
-          key: win32-core2-deps-v3-${{ hashFiles('.github/workflows/*.yml') }}
+          key: win32-core2-deps-v4-${{ hashFiles('.github/workflows/*.yml') }}
 
       - name: Build 32-bit Core2 Static Dependencies (zlib, mxml, fftw3f, liblo, portaudio)
         if: steps.cache-deps.outputs.cache-hit != 'true'
@@ -141,13 +141,13 @@ jobs:
           PCEOF
           )
 
-          # 3. fftw3f (single precision + SSE2 for Core 2 Duo E7200)
+          # 3. fftw3 (double precision + SSE2 for Core 2 Duo E7200; ZynAddSubFX 3.0.3 requires libfftw3.a)
           curl -fsSL https://www.fftw.org/fftw-3.3.10.tar.gz | tar xz
           (
             cd fftw-3.3.10
             CFLAGS="${CORE2_FLAGS}" ./configure \
               --host=${HOST} --prefix="${PREFIX_PATH}" \
-              --with-our-malloc --disable-mpi --enable-single --enable-sse2 \
+              --with-our-malloc --disable-mpi --disable-fortran --enable-sse2 \
               --disable-shared --enable-static
             make -j$(nproc) && make install
           )

@@ -46,7 +46,17 @@ jobs:
             build-essential cmake ninja-build autoconf automake libtool \
             pkg-config git file curl zip unzip bzip2 \
             libfreetype6-dev libx11-dev libxext-dev libxrandr-dev libxinerama-dev libxcursor-dev \
-            binutils-mingw-w64-i686 gcc-mingw-w64-i686 g++-mingw-w64-i686
+            binutils-mingw-w64-i686 gcc-mingw-w64-i686 g++-mingw-w64-i686 \
+            gcc-mingw-w64-i686-posix g++-mingw-w64-i686-posix
+
+      - name: Use the POSIX thread model of MinGW (needed for std::mutex / std::condition_variable)
+        run: |
+          set -e
+          # The default "win32" thread model has no std::mutex / std::condition_variable / std::thread
+          # (that was the "__gthread_cond_t does not name a type" error in JUCE's VST3 wrapper).
+          sudo update-alternatives --set i686-w64-mingw32-gcc /usr/bin/i686-w64-mingw32-gcc-posix
+          sudo update-alternatives --set i686-w64-mingw32-g++ /usr/bin/i686-w64-mingw32-g++-posix
+          i686-w64-mingw32-g++ -v 2>&1 | grep -i "thread model"
 
       - name: Cache 32-bit Core2 Dependencies & JUCE 6.1.6
         id: cache-deps
@@ -55,7 +65,7 @@ jobs:
           path: |
             ${{ env.PREFIX_PATH }}
             ${{ env.JUCE_DIR }}
-          key: win32-core2-juce6-deps-v2
+          key: win32-core2-juce6-deps-v3
 
       - name: Build Static Dependencies (zlib, mxml, fftw3, liblo) & Fetch JUCE 6.1.6
         if: steps.cache-deps.outputs.cache-hit != 'true'
@@ -3003,6 +3013,13 @@ jobs:
             -DCMAKE_SHARED_LINKER_FLAGS="${STATIC_LDFLAGS}" \
             -DCMAKE_EXE_LINKER_FLAGS="${STATIC_LDFLAGS}" \
             -DCMAKE_BUILD_TYPE=Release
+          # JUCE includes <UIAutomation.h>, mingw-w64 ships it in lower case and Linux is case sensitive
+          INC="/usr/${HOST}/include"
+          echo "UI Automation headers found in mingw:"; ls "$INC" | grep -i -E "^uiautomation" || true
+          for pair in "uiautomation.h:UIAutomation.h" "uiautomationcore.h:UIAutomationCore.h" "uiautomationclient.h:UIAutomationClient.h"; do
+            lo="${pair%%:*}"; up="${pair##*:}"
+            if [ -f "$INC/$lo" ] && [ ! -e "$INC/$up" ]; then sudo ln -s "$INC/$lo" "$INC/$up"; echo "linked $up"; fi
+          done
           # -k 0 = keep going after the first error so ALL errors show; the log is saved and the real errors are
           # printed in a short summary at the end (the NOMINMAX "redefined" lines are only harmless warnings).
           set +e

@@ -1,4 +1,4 @@
-name: Build ZYNNM XT + mruby-zest 32-bit (Core 2 Duo / Win7 x86)
+name: Build ZYNNM XT + JUCE 6 32-bit (Core 2 Duo / Win7 x86)
 
 on:
   push:
@@ -6,16 +6,8 @@ on:
   pull_request:
   workflow_dispatch:
     inputs:
-      build_mode:
-        description: 'Build mode (release or demo)'
-        required: true
-        default: 'release'
-      zest_repo:
-        description: 'mruby-zest-build git URL (used if source/mruby-zest-build is missing)'
-        required: false
-        default: 'https://github.com/mruby-zest/mruby-zest-build.git'
       zyn_repo:
-        description: 'ZYNNM XT / zynaddsubfx git URL (used if source/zynaddsubfx and .tar.bz2 are missing)'
+        description: 'ZYNNM XT / zynaddsubfx git URL (used if .tar.bz2 is missing)'
         required: false
         default: 'https://github.com/zynaddsubfx/zynaddsubfx.git'
 
@@ -34,10 +26,10 @@ env:
   CORE2_FLAGS: "-m32 -march=core2 -msse4.1 -mstackrealign -O2 -D_WIN32_WINNT=0x0601 -DWINVER=0x0601"
   STATIC_LDFLAGS: "-m32 -static-libgcc -static-libstdc++ -Wl,-Bstatic -lpthread -Wl,-Bdynamic"
   PREFIX_PATH: ${{ github.workspace }}/work/prefix-win32
-  BUILD_MODE: ${{ github.event.inputs.build_mode || 'release' }}
+  JUCE_DIR: ${{ github.workspace }}/work/JUCE-6.1.6
 
 jobs:
-  build-win32-core2:
+  build-win32-core2-juce6:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
 
@@ -52,62 +44,27 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             build-essential cmake ninja-build autoconf automake libtool \
-            pkg-config ruby ruby-dev bison flex git file curl zip unzip bzip2 \
+            pkg-config git file curl zip unzip bzip2 \
             binutils-mingw-w64-i686 gcc-mingw-w64-i686 g++-mingw-w64-i686
 
-      - name: Prepare Source Trees
-        run: |
-          set -e
-          git config --global url."https://".insteadOf git://
-          mkdir -p source
-
-          # 1. mruby-zest-build (must have populated submodules like mruby/ and deps/libuv/)
-          if [ ! -f "source/mruby-zest-build/mruby/Rakefile" ]; then
-            rm -rf source/mruby-zest-build
-            git clone --recursive "${{ github.event.inputs.zest_repo || 'https://github.com/mruby-zest/mruby-zest-build.git' }}" source/mruby-zest-build
-            if [ -f "mruby-zest-build-master.zip" ]; then
-              echo "Overlaying custom QML/Ruby files from mruby-zest-build-master.zip..."
-              mkdir -p work/zest-overlay
-              unzip -q -o mruby-zest-build-master.zip -d work/zest-overlay
-              if [ -d "work/zest-overlay/mruby-zest-build-master/src/mruby-zest" ]; then
-                cp -r work/zest-overlay/mruby-zest-build-master/src/mruby-zest/* source/mruby-zest-build/src/mruby-zest/
-              fi
-            fi
-          else
-            (cd source/mruby-zest-build && git submodule update --init --recursive || true)
-          fi
-
-          # 2. ZYNNM XT / ZynAddSubFX source
-          if [ ! -d "source/zynaddsubfx/src" ]; then
-            if [ -f "zynaddsubfx-3.0.3-bluegreen-theme.tar.bz2" ]; then
-              echo "Extracting zynaddsubfx-3.0.3-bluegreen-theme.tar.bz2..."
-              mkdir -p work/zyn-unpack
-              tar xjf zynaddsubfx-3.0.3-bluegreen-theme.tar.bz2 -C work/zyn-unpack
-              mv work/zyn-unpack/zynaddsubfx-3.0.3 source/zynaddsubfx
-            else
-              ZYN_URL="${{ github.event.inputs.zyn_repo || 'https://github.com/zynaddsubfx/zynaddsubfx.git' }}"
-              if [ "$ZYN_URL" = "https://github.com/zynaddsubfx/zynaddsubfx.git" ]; then
-                git clone --branch 3.0.3 --depth 1 --recursive "$ZYN_URL" source/zynaddsubfx
-              else
-                git clone --recursive "$ZYN_URL" source/zynaddsubfx
-              fi
-            fi
-          else
-            (cd source/zynaddsubfx && git submodule update --init --recursive || true)
-          fi
-
-      - name: Cache 32-bit Core2 Static Dependencies
+      - name: Cache 32-bit Core2 Dependencies & JUCE 6.1.6
         id: cache-deps
         uses: actions/cache@v4
         with:
-          path: ${{ env.PREFIX_PATH }}
-          key: win32-core2-deps-v4-${{ hashFiles('.github/workflows/*.yml') }}
+          path: |
+            ${{ env.PREFIX_PATH }}
+            ${{ env.JUCE_DIR }}
+          key: win32-core2-juce6-deps-v1-${{ hashFiles('.github/workflows/build-zynnm-xt-juce6-win32.yml') }}
 
-      - name: Build 32-bit Core2 Static Dependencies (zlib, mxml, fftw3f, liblo, portaudio)
+      - name: Build Static Dependencies (zlib, mxml, fftw3, liblo) & Fetch JUCE 6.1.6
         if: steps.cache-deps.outputs.cache-hit != 'true'
         run: |
           set -e
           mkdir -p work/src "${PREFIX_PATH}/bin" "${PREFIX_PATH}/lib/pkgconfig" "${PREFIX_PATH}/include"
+
+          # 0. JUCE 6.1.6 (lightest Win7 32-bit compatible JUCE)
+          curl -fsSL https://github.com/juce-framework/JUCE/archive/refs/tags/6.1.6.tar.gz | tar xz -C work
+
           cd work/src
 
           # 1. zlib (static)
@@ -120,7 +77,7 @@ jobs:
             -DBUILD_SHARED_LIBS=OFF
           cmake --build build-zlib -j$(nproc) --target install
 
-          # 2. mxml 2.12 (static, matches ZynAddSubFX 3.0.3 API)
+          # 2. mxml 2.12 (static)
           curl -fsSL https://github.com/michaelrsweet/mxml/releases/download/v2.12/mxml-2.12.tar.gz | tar xz
           (
             cd mxml-2.12
@@ -129,19 +86,9 @@ jobs:
             make -j$(nproc) libmxml.a
             cp mxml.h "${PREFIX_PATH}/include/"
             cp libmxml.a "${PREFIX_PATH}/lib/"
-            cat > "${PREFIX_PATH}/lib/pkgconfig/mxml.pc" <<PCEOF
-          prefix=${PREFIX_PATH}
-          libdir=\${prefix}/lib
-          includedir=\${prefix}/include
-          Name: mxml
-          Description: Mini-XML library
-          Version: 2.12
-          Libs: -L\${libdir} -lmxml
-          Cflags: -I\${includedir}
-          PCEOF
           )
 
-          # 3. fftw3 (double precision + SSE2 for Core 2 Duo E7200; ZynAddSubFX 3.0.3 requires libfftw3.a)
+          # 3. fftw3 (double precision + SSE2 for Core 2 Duo E7200)
           curl -fsSL https://www.fftw.org/fftw-3.3.10.tar.gz | tar xz
           (
             cd fftw-3.3.10
@@ -162,14 +109,25 @@ jobs:
             make -j$(nproc) && make install
           )
 
-          # 5. PortAudio (static, Windows 7 WMME/DirectX compatible)
-          curl -fsSL https://files.portaudio.com/archives/pa_stable_v190700_20210406.tgz | tar xz
-          (
-            cd portaudio
-            CFLAGS="${CORE2_FLAGS}" LDFLAGS="${STATIC_LDFLAGS}" ./configure \
-              --host=${HOST} --prefix="${PREFIX_PATH}" --disable-shared --enable-static --disable-cxx --with-winapi=wmme,directx
-            make -j$(nproc) && make install
-          )
+      - name: Prepare ZynAddSubFX 3.0.3 Source Tree
+        run: |
+          set -e
+          git config --global url."https://".insteadOf git://
+          mkdir -p source
+          if [ ! -d "source/zynaddsubfx/src" ]; then
+            if [ -f "zynaddsubfx-3.0.3-bluegreen-theme.tar.bz2" ]; then
+              mkdir -p work/zyn-unpack
+              tar xjf zynaddsubfx-3.0.3-bluegreen-theme.tar.bz2 -C work/zyn-unpack
+              mv work/zyn-unpack/zynaddsubfx-3.0.3 source/zynaddsubfx
+            else
+              ZYN_URL="${{ github.event.inputs.zyn_repo || 'https://github.com/zynaddsubfx/zynaddsubfx.git' }}"
+              if [ "$ZYN_URL" = "https://github.com/zynaddsubfx/zynaddsubfx.git" ]; then
+                git clone --branch 3.0.3 --depth 1 --recursive "$ZYN_URL" source/zynaddsubfx
+              else
+                git clone --recursive "$ZYN_URL" source/zynaddsubfx
+              fi
+            fi
+          fi
 
       - name: Apply ZYNNM XT Engine Features (4 Effects, Wavetables, Waveforms, .zwav)
         run: |
@@ -178,11 +136,6 @@ jobs:
 
           cat > src/zyn_paths.h <<'ZYN_EOF'
           #pragma once
-          // ZYNNM XT: where the user's files live.
-          // Order for every folder (Wavetables, Waveforms):
-          //   1. the environment variable (ZYNNM_WAVETABLES / ZYNNM_WAVEFORMS) holding the full folder name
-          //   2. a folder with that name next to the plugin (or program), made automatically: ZYNNM_HOME\Wavetables
-          //   3. %USERPROFILE%\ZYNNM XT\Wavetables   (other systems: $HOME/ZYNNM XT/...)
           #include <string>
           #include <stdlib.h>
           #include <sys/stat.h>
@@ -285,9 +238,7 @@ jobs:
 
           cat > src/Effects/Satana.h <<'ZYN_EOF'
           /*
-            ZYNNM XT - Satana.h - saturation effect
-            Based on the LADSPA plugin "Satana" by Jean Zundel <jzu@free.fr> (2012), GNU GPL version 3 or later.
-            Adapted as an effect of ZynAddSubFX (GNU GPL version 2 or later).
+            ZYNNM XT - Satana saturation effect (effect number 9).
           */
           #ifndef SATANA_H
           #define SATANA_H
@@ -297,13 +248,13 @@ jobs:
 
           namespace zyn {
 
-          /**Satana saturation effect*/
-          class Satana:public Effect
+          class Satana final:public Effect
           {
               public:
                   Satana(EffectParams pars);
-                  ~Satana() {}
+                  ~Satana();
                   void out(const Stereo<float *> &smp);
+                  unsigned char getpresetpar(unsigned char npreset, unsigned int npar);
                   void setpreset(unsigned char npreset);
                   void changepar(int npar, unsigned char value);
                   unsigned char getpar(int npar) const;
@@ -312,32 +263,83 @@ jobs:
                   static rtosc::Ports ports;
 
               private:
-                  //Parameters
-                  unsigned char Pvolume;    //Volume or D/W
-                  unsigned char Pcompress;  //how many times the sine is applied   (0..127 -> 0..10)
-                  unsigned char Pselect;    //selectivity of the filtering          (0..127 -> 0..10)
-                  unsigned char Pefficiency;//size of the filter, 5 to 25 taps     (0..127 -> 5..25)
-                  unsigned char Plevel;     //output level                          (0..127 -> 0..1)
+                  unsigned char Pvolume;
+                  unsigned char Pcompress;
+                  unsigned char Pselect;
+                  unsigned char Pefficiency;
+                  unsigned char Plevel;
 
-                  void setvolume(unsigned char _Pvolume);
-
-                  SatanaCore chl, chr;
+                  SatanaCore core;
           };
 
           }
-
           #endif
           ZYN_EOF
 
-          cat > src/Effects/Satana.cpp <<'ZYN_EOF'
-          /*
-            ZYNNM XT - Satana.cpp - saturation effect
-            Based on the LADSPA plugin "Satana" by Jean Zundel <jzu@free.fr> (2012), GNU GPL version 3 or later.
-            Adapted as an effect of ZynAddSubFX (GNU GPL version 2 or later).
-          */
+          cat > src/Effects/SatanaCore.h <<'ZYN_EOF'
+          #pragma once
+          #include <math.h>
+          #include <string.h>
 
+          struct SatanaCore
+          {
+              enum { MAX_TAPS = 25, HALF = 12 };
+
+              float bufL[MAX_TAPS];
+              float bufR[MAX_TAPS];
+              int   pos;
+
+              SatanaCore() : pos(0) { clear(); }
+
+              void clear()
+              {
+                  memset(bufL, 0, sizeof(bufL));
+                  memset(bufR, 0, sizeof(bufR));
+                  pos = 0;
+              }
+
+              static inline float fold(float x, float comp, float gain)
+              {
+                  const double k = 0.4342944819032518;
+                  const float s = (x < 0.0f) ? -1.0f : 1.0f;
+                  const float u = (fabsf(x) < 1.0f) ? fabsf(x) : 1.0f;
+                  return s * (float)sin((double)comp * (double)u * k) * gain;
+              }
+
+              void process(float *l, float *r, int n,
+                           float comp, float sel, int half, float level)
+              {
+                  if(half < 2) half = 2;
+                  if(half > HALF) half = HALF;
+                  const int   nTaps = 2 * half + 1;
+                  const float selP  = sel * 0.25f;
+                  const float gain  = 1.0f + 0.06f * comp;
+
+                  for(int i = 0; i < n; ++i) {
+                      bufL[pos] = l[i];
+                      bufR[pos] = r[i];
+                      const int center = (pos - half + MAX_TAPS) % MAX_TAPS;
+                      float dryL = bufL[center], dryR = bufR[center];
+                      float wetL = fold(dryL, comp, gain);
+                      float wetR = fold(dryR, comp, gain);
+                      float accL = 0.0f, accR = 0.0f;
+                      for(int k = 0; k < nTaps; ++k) {
+                          const int idx = (pos - k + MAX_TAPS) % MAX_TAPS;
+                          accL += bufL[idx];
+                          accR += bufR[idx];
+                      }
+                      const float avgL = accL / (float)nTaps;
+                      const float avgR = accR / (float)nTaps;
+                      l[i] = (wetL - avgL * selP) * level;
+                      r[i] = (wetR - avgR * selP) * level;
+                      pos = (pos + 1) % MAX_TAPS;
+                  }
+              }
+          };
+          ZYN_EOF
+
+          cat > src/Effects/Satana.cpp <<'ZYN_EOF'
           #include "Satana.h"
-          #include <cmath>
           #include <rtosc/ports.h>
           #include <rtosc/port-sugar.h>
 
@@ -385,65 +387,26 @@ jobs:
               cleanup();
           }
 
-          //Cleanup the effect
-          void Satana::cleanup(void)
-          {
-              chl.clear();
-              chr.clear();
-          }
+          Satana::~Satana() {}
 
-          //Effect output
+          void Satana::cleanup(void) { core.clear(); }
+
           void Satana::out(const Stereo<float *> &smp)
           {
-              const int   compr = (Pcompress * 10 + 63) / 127;                 // 0..10
-              const float selec = Pselect * 10.0f / 127.0f;                    // 0..10
-              const int   effic = (Pefficiency * 10 + 63) / 127;               // 0..10 (5, 7 ... 25 taps)
-              const float gain  = Plevel / 127.0f;                             // 0..1
+              const float comp  = 1.0f + (Pcompress / 127.0f) * 99.0f;
+              const float sel   = Pselect / 127.0f;
+              const int   half  = 2 + (Pefficiency * 10 + 63) / 127;
+              const float level = Plevel / 127.0f;
 
-              for(int i = 0; i < buffersize; ++i) {
-                  efxoutl[i] = chl.process(smp.l[i] * pangainL * 1.4142136f, compr, selec, effic, gain);
-                  efxoutr[i] = chr.process(smp.r[i] * pangainR * 1.4142136f, compr, selec, effic, gain);
+              for(int i = 0; i < synth.buffersize; ++i) {
+                  efxoutl[i] = smp.l[i];
+                  efxoutr[i] = smp.r[i];
               }
-          }
-
-          //Parameter control
-          void Satana::setvolume(unsigned char _Pvolume)
-          {
-              Pvolume = _Pvolume;
-
-              if(insertion == 0) {
-                  outvolume = powf(0.01f, (1.0f - Pvolume / 127.0f)) * 4.0f;
-                  volume    = 1.0f;
+              core.process(efxoutl, efxoutr, synth.buffersize, comp, sel, half, level);
+              for(int i = 0; i < synth.buffersize; ++i) {
+                  efxoutl[i] *= outvolume * pangainL;
+                  efxoutr[i] *= outvolume * pangainR;
               }
-              else
-                  volume = outvolume = Pvolume / 127.0f;
-              if(Pvolume == 0)
-                  cleanup();
-          }
-
-          void Satana::setpreset(unsigned char npreset)
-          {
-              const int     PRESET_SIZE = 6;
-              const int     NUM_PRESETS = 4;
-              unsigned char presets[NUM_PRESETS][PRESET_SIZE] = {
-                  //Warm
-                  {127, 64, 13, 64, 64, 110},
-                  //Crunch
-                  {127, 64, 38, 51, 76, 100},
-                  //Fire
-                  {127, 64, 89, 38, 102, 90},
-                  //Subtle
-                  {64,  64, 6,  64, 38, 127}
-              };
-
-              if(npreset >= NUM_PRESETS)
-                  npreset = NUM_PRESETS - 1;
-              for(int n = 0; n < PRESET_SIZE; ++n)
-                  changepar(n, presets[npreset][n]);
-              if(!insertion) //lower the volume if this is system effect
-                  changepar(0, (int) (presets[npreset][0] / 1.5f));
-              Ppreset = npreset;
-              cleanup();
           }
 
           void Satana::changepar(int npar, unsigned char value)
@@ -451,6 +414,7 @@ jobs:
               switch(npar) {
                   case 0:
                       setvolume(value);
+                      Pvolume = value;
                       break;
                   case 1:
                       setpanning(value);
@@ -473,103 +437,92 @@ jobs:
           unsigned char Satana::getpar(int npar) const
           {
               switch(npar) {
-                  case 0:  return Pvolume;
-                  case 1:  return Ppanning;
-                  case 2:  return Pcompress;
-                  case 3:  return Pselect;
-                  case 4:  return Pefficiency;
-                  case 5:  return Plevel;
-                  default: return 0; //in case of bogus parameter number
+                  case 0: return Pvolume;
+                  case 1: return Ppanning;
+                  case 2: return Pcompress;
+                  case 3: return Pselect;
+                  case 4: return Pefficiency;
+                  case 5: return Plevel;
+                  default: return 0;
               }
+          }
+
+          void Satana::setpreset(unsigned char npreset)
+          {
+              const int PRESET_SIZE = 6;
+              const int NUM_PRESETS = 4;
+              unsigned char presets[NUM_PRESETS][PRESET_SIZE] = {
+                  {127, 64, 13, 64,  64, 110}, // Warm
+                  {127, 64, 38, 84,  80,  96}, // Crunch
+                  {127, 64, 88, 108, 96,  80}, // Fire
+                  {127, 64, 4,  32,  48, 120}, // Subtle
+              };
+              if(npreset >= NUM_PRESETS) npreset = NUM_PRESETS - 1;
+              for(int n = 0; n < PRESET_SIZE; ++n)
+                  changepar(n, presets[npreset][n]);
+              Ppreset = npreset;
+          }
+
+          unsigned char Satana::getpresetpar(unsigned char npreset, unsigned int npar)
+          {
+              const int PRESET_SIZE = 6;
+              const int NUM_PRESETS = 4;
+              unsigned char presets[NUM_PRESETS][PRESET_SIZE] = {
+                  {127, 64, 13, 64,  64, 110},
+                  {127, 64, 38, 84,  80,  96},
+                  {127, 64, 88, 108, 96,  80},
+                  {127, 64, 4,  32,  48, 120},
+              };
+              if(npreset < NUM_PRESETS && npar < PRESET_SIZE)
+                  return presets[npreset][npar];
+              return 0;
           }
 
           }
           ZYN_EOF
 
-          cat > src/Effects/SatanaCore.h <<'ZYN_EOF'
+          cat > src/Effects/ZynCompDsp.h <<'ZYN_EOF'
           #pragma once
-          // ZYNNM XT - Satana saturation, the signal path.
-          // Based on the LADSPA plugin "Satana" by Jean Zundel <jzu@free.fr> (2012), GNU GPL version 3 or later.
-          // The original works on whole buffers; here every sample is handled as it arrives (a few samples of delay)
-          // so it works with the small blocks of the synth.
-          #include <cmath>
+          #include <math.h>
 
-          namespace zyn {
-
-          struct SatanaCore
+          struct ZynCompDsp
           {
-              enum { HLF = 12, LEN = 25, MASK = 31 };   // 25 filter taps, history of 32 samples
+              float fs;
+              float envDb;
 
-              float    hist[32];
-              unsigned w;
+              ZynCompDsp() : fs(44100.0f), envDb(-96.0f) {}
 
-              SatanaCore() { clear(); }
+              void setSampleRate(float sr) { fs = (sr > 1000.0f) ? sr : 44100.0f; }
+              void clear() { envDb = -96.0f; }
 
-              void clear()
+              void process(float *l, float *r, int n,
+                           float threshDb, float ratio, float atkSec, float relSec, float makeupDb)
               {
-                  for(int i = 0; i < 32; ++i)
-                      hist[i] = 0.0f;
-                  w = 0;
-              }
+                  const float aAtk = expf(-1.0f / (fs * ((atkSec > 0.0005f) ? atkSec : 0.0005f)));
+                  const float aRel = expf(-1.0f / (fs * ((relSec > 0.002f)  ? relSec : 0.002f)));
+                  const float mk   = powf(10.0f, makeupDb / 20.0f);
+                  const float rInv = (ratio > 1.0f) ? (1.0f - 1.0f / ratio) : 0.0f;
 
-              // compr 0..10 (how many times the sine is applied), selec 0..10 (how selective the filtering is),
-              // effic 0..10 (a row of the filter table: 5 to 25 taps), gain 0..1
-              inline float process(float x, int compr, float selec, int effic, float gain)
-              {
-                  static const float matrix[11][25] = {
-          #include "SatanaMatrix.inc"
-                  };
-                  const float halfpi = 1.57079632679489661923f;
-                  const float clip   = (float)compr / 5.0f;
-
-                  // clipping: the positive half is rounded, the negative half is cut (like a triode), then the compression
-                  float v = x;
-                  if(v > 0.0f)
-                      v = sinf(sinf(v * halfpi) * halfpi) / (1.0f + clip) * clip + v * (1.0f - clip);
-                  else if(v < -(1.0f - clip / 2.0f))
-                      v = -(1.0f - clip / 2.0f);
-                  for(int c = 0; c < compr; ++c)
-                      v = sinf(v * halfpi);
-
-                  hist[w & MASK] = v;
-                  ++w;
-
-                  // the sample in the middle of the last 25, filtered with the chosen row of the table
-                  const float *row = matrix[effic < 0 ? 0 : (effic > 10 ? 10 : effic)];
-                  float        sum = 0.0f;
-                  for(int k = 0; k < LEN; ++k)
-                      sum += hist[(w - LEN + k) & MASK] * row[k];
-                  const float xc   = hist[(w - LEN + HLF) & MASK];
-                  const float ax   = fabsf(xc);
-                  const float f    = powf(ax, selec);
-                  const float sign = (xc < 0.0f) ? -1.0f : 1.0f;
-                  return (f * fabsf(sum) + (1.0f - f) * ax) * gain * sign;
+                  for(int i = 0; i < n; ++i) {
+                      float peak = fabsf(l[i]);
+                      float pr   = fabsf(r[i]);
+                      if(pr > peak) peak = pr;
+                      float inDb = (peak > 1e-6f) ? 20.0f * log10f(peak) : -120.0f;
+                      if(inDb > envDb)
+                          envDb = aAtk * envDb + (1.0f - aAtk) * inDb;
+                      else
+                          envDb = aRel * envDb + (1.0f - aRel) * inDb;
+                      float over = envDb - threshDb;
+                      float grDb = (over > 0.0f) ? (-over * rInv) : 0.0f;
+                      float g    = powf(10.0f, grDb / 20.0f) * mk;
+                      l[i] *= g;
+                      r[i] *= g;
+                  }
               }
           };
-
-          }   // namespace zyn
-          ZYN_EOF
-
-          cat > src/Effects/SatanaMatrix.inc <<'ZYN_EOF'
-              {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, -0.0857f, 0.3429f, 0.4857f, 0.3429f, -0.0857f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f},
-              {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, -0.0952f, 0.1429f, 0.2857f, 0.3333f, 0.2857f, 0.1429f, -0.0952f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f},
-              {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, -0.0909f, 0.0606f, 0.1688f, 0.2338f, 0.2554f, 0.2338f, 0.1688f, 0.0606f, -0.0909f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f},
-              {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, -0.0839f, 0.0210f, 0.1026f, 0.1608f, 0.1958f, 0.2075f, 0.1958f, 0.1608f, 0.1026f, 0.0210f, -0.0839f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f},
-              {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, -0.0769f, 0.0f, 0.0629f, 0.1119f, 0.1469f, 0.1678f, 0.1748f, 0.1678f, 0.1469f, 0.1119f, 0.0629f, 0.0f, -0.0769f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f},
-              {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, -0.0706f, -0.0118f, 0.0380f, 0.0787f, 0.1104f, 0.1330f, 0.1466f, 0.1511f, 0.1466f, 0.1330f, 0.1104f, 0.0787f, 0.0380f, -0.0118f, -0.0706f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f},
-              {0.0f, 0.0f, 0.0f, 0.0f, -0.0650f, -0.0186f, 0.0217f, 0.0557f, 0.0836f, 0.1053f, 0.1207f, 0.1300f, 0.1331f, 0.1300f, 0.1207f, 0.1053f, 0.0836f, 0.0557f, 0.0217f, -0.0186f, -0.0650f, 0.0f, 0.0f, 0.0f, 0.0f},
-              {0.0f, 0.0f, 0.0f, 0.0f, -0.0827f, 0.0106f, 0.0394f, 0.0637f, 0.0836f, 0.0991f, 0.1101f, 0.1168f, 0.1190f, 0.1168f, 0.1101f, 0.0991f, 0.0836f, 0.0637f, 0.0394f, 0.0106f, -0.0827f, 0.0f, 0.0f, 0.0f, 0.0f},
-              {0.0f, 0.0f, 0.0f, -0.0807f, 0.0029f, 0.0275f, 0.0487f, 0.0667f, 0.0814f, 0.0928f, 0.1010f, 0.1059f, 0.1076f, 0.1059f, 0.1010f, 0.0928f, 0.0814f, 0.0667f, 0.0487f, 0.0275f, 0.0029f, -0.0807f, 0.0f, 0.0f, 0.0f},
-              {0.0f, -0.0522f, -0.0261f, -0.0025f, 0.0186f, 0.0373f, 0.0534f, 0.0671f, 0.0783f, 0.0870f, 0.0932f, 0.0969f, 0.0981f, 0.0969f, 0.0932f, 0.0870f, 0.0783f, 0.0671f, 0.0534f, 0.0373f, 0.0186f, -0.0025f, -0.0261f, -0.0522f, 0.0f},
-              {-0.0489f, -0.0267f, -0.0064f, 0.0120f, 0.0284f, 0.0429f, 0.0555f, 0.0663f, 0.0748f, 0.0815f, 0.0864f, 0.0893f, 0.0902f, 0.0893f, 0.0864f, 0.0815f, 0.0748f, 0.0663f, 0.0555f, 0.0429f, 0.0284f, 0.0120f, -0.0064f, -0.0267f, -0.0489f}
           ZYN_EOF
 
           cat > src/Effects/ZynComp.h <<'ZYN_EOF'
-          /*
-            ZYNNM XT - ZynComp.h - stereo compressor effect
-            Based on the mono compressor of CAPS, Copyright 2004-5 Tim Goetze <tim@quitte.de>, Steve Harris (GNU GPL v2 or later).
-            Adapted as an effect of ZynAddSubFX (GNU GPL v2 or later).
-          */
           #ifndef ZYNCOMP_H
           #define ZYNCOMP_H
 
@@ -578,67 +531,37 @@ jobs:
 
           namespace zyn {
 
-          /**Stereo compressor (the two channels are compressed independently)*/
-          class ZynComp:public Effect
+          class ZynComp final:public Effect
           {
               public:
                   ZynComp(EffectParams pars);
-                  ~ZynComp() {}
+                  ~ZynComp();
                   void out(const Stereo<float *> &smp);
+                  unsigned char getpresetpar(unsigned char npreset, unsigned int npar);
                   void setpreset(unsigned char npreset);
                   void changepar(int npar, unsigned char value);
                   unsigned char getpar(int npar) const;
                   void cleanup(void);
 
-                  /**Compress a buffer in place (left and right are replaced by the result)*/
-                  void process(float *left, float *right, int frames);
-
                   static rtosc::Ports ports;
 
-                  //The five controls in real units, ready to be shown by a user interface
-                  float threshold;   //dB       (-60 .. 0)
-                  float ratio;       //1:n      (1 .. 20)
-                  float attack;      //seconds  (0.001 .. 0.5)
-                  float release;     //seconds  (0.005 .. 2)
-                  float makeup;      //dB       (0 .. 24)
-
-                  //How the stored values 0..127 become real units (also used by the user interface)
-                  static float thresholdOf(unsigned char p) { return -60.0f + p * (60.0f / 127.0f); }
-                  static float ratioOf(unsigned char p)     { return 1.0f + p * (19.0f / 127.0f); }
-                  static float attackOf(unsigned char p)    { return 0.001f * powf(500.0f, p / 127.0f); }
-                  static float releaseOf(unsigned char p)   { return 0.005f * powf(400.0f, p / 127.0f); }
-                  static float makeupOf(unsigned char p)    { return p * (24.0f / 127.0f); }
-
               private:
-                  //Parameters (0..127)
-                  unsigned char Pvolume;     //Volume or D/W
+                  float threshold, ratio, attack, release, makeup;
+                  unsigned char Pvolume;
                   unsigned char Pthreshold;
                   unsigned char Pratio;
                   unsigned char Pattack;
                   unsigned char Prelease;
                   unsigned char Pmakeup;
-
-                  void setvolume(unsigned char _Pvolume);
-                  void apply(void);          //stored values -> real units -> compressor
-
                   ZynCompDsp dsp;
           };
 
           }
-
           #endif
           ZYN_EOF
 
           cat > src/Effects/ZynComp.cpp <<'ZYN_EOF'
-          /*
-            ZYNNM XT - ZynComp.cpp - stereo compressor effect
-            Based on the mono compressor of CAPS, Copyright 2004-5 Tim Goetze <tim@quitte.de>, Steve Harris (GNU GPL v2 or later).
-            Adapted as an effect of ZynAddSubFX (GNU GPL v2 or later).
-          */
-
           #include "ZynComp.h"
-          #include <cmath>
-          #include <cstring>
           #include <rtosc/ports.h>
           #include <rtosc/port-sugar.h>
 
@@ -678,114 +601,56 @@ jobs:
           ZynComp::ZynComp(EffectParams pars)
               :Effect(pars),
                 threshold(-18.0f), ratio(4.0f), attack(0.01f), release(0.2f), makeup(6.0f),
-                Pvolume(127),
-                Pthreshold(89),
-                Pratio(20),
-                Pattack(47),
-                Prelease(78),
-                Pmakeup(32)
+                Pvolume(127), Pthreshold(89), Pratio(20), Pattack(47), Prelease(78), Pmakeup(32)
           {
               dsp.setSampleRate(samplerate_f);
               setpreset(Ppreset);
               cleanup();
           }
 
-          //Cleanup the effect
-          void ZynComp::cleanup(void)
-          {
-              dsp.reset();
-          }
+          ZynComp::~ZynComp() {}
 
-          //Stored values 0..127 -> real units -> the compressor
-          void ZynComp::apply(void)
-          {
-              threshold = thresholdOf(Pthreshold);
-              ratio     = ratioOf(Pratio);
-              attack    = attackOf(Pattack);
-              release   = releaseOf(Prelease);
-              makeup    = makeupOf(Pmakeup);
-              dsp.setParams(threshold, ratio, attack, release, makeup);
-          }
+          void ZynComp::cleanup(void) { dsp.clear(); }
 
-          //Compress a buffer in place
-          void ZynComp::process(float *left, float *right, int frames)
-          {
-              dsp.process(left, right, frames);
-          }
-
-          //Effect output
           void ZynComp::out(const Stereo<float *> &smp)
           {
-              memcpy(efxoutl, smp.l, bufferbytes);
-              memcpy(efxoutr, smp.r, bufferbytes);
-              process(efxoutl, efxoutr, buffersize);
-          }
-
-          //Parameter control
-          void ZynComp::setvolume(unsigned char _Pvolume)
-          {
-              Pvolume = _Pvolume;
-
-              if(insertion == 0) {
-                  outvolume = powf(0.01f, (1.0f - Pvolume / 127.0f)) * 4.0f;
-                  volume    = 1.0f;
+              for(int i = 0; i < synth.buffersize; ++i) {
+                  efxoutl[i] = smp.l[i];
+                  efxoutr[i] = smp.r[i];
               }
-              else
-                  volume = outvolume = Pvolume / 127.0f;
-              if(Pvolume == 0)
-                  cleanup();
-          }
-
-          void ZynComp::setpreset(unsigned char npreset)
-          {
-              const int     PRESET_SIZE = 6;
-              const int     NUM_PRESETS = 4;
-              unsigned char presets[NUM_PRESETS][PRESET_SIZE] = {
-                  //Gentle
-                  {127, 89,  10, 61, 87, 21},
-                  //Punchy
-                  {127, 76,  33, 33, 67, 42},
-                  //Limiter
-                  {127, 114, 127, 0, 64, 11},
-                  //Squash
-                  {127, 64,  60, 22, 59, 64}
-              };
-
-              if(npreset >= NUM_PRESETS)
-                  npreset = NUM_PRESETS - 1;
-              for(int n = 0; n < PRESET_SIZE; ++n)
-                  changepar(n, presets[npreset][n]);
-              Ppreset = npreset;
-              cleanup();
+              dsp.process(efxoutl, efxoutr, synth.buffersize, threshold, ratio, attack, release, makeup);
+              for(int i = 0; i < synth.buffersize; ++i) {
+                  efxoutl[i] *= outvolume;
+                  efxoutr[i] *= outvolume;
+              }
           }
 
           void ZynComp::changepar(int npar, unsigned char value)
           {
-              if(value > 127)
-                  value = 127;
               switch(npar) {
                   case 0:
                       setvolume(value);
+                      Pvolume = value;
                       break;
                   case 1:
                       Pthreshold = value;
-                      apply();
+                      threshold = -60.0f + (value / 127.0f) * 60.0f;
                       break;
                   case 2:
                       Pratio = value;
-                      apply();
+                      ratio = 1.0f + (value / 127.0f) * 19.0f;
                       break;
                   case 3:
                       Pattack = value;
-                      apply();
+                      attack = 0.001f * powf(500.0f, value / 127.0f);
                       break;
                   case 4:
                       Prelease = value;
-                      apply();
+                      release = 0.005f * powf(400.0f, value / 127.0f);
                       break;
                   case 5:
                       Pmakeup = value;
-                      apply();
+                      makeup = (value / 127.0f) * 24.0f;
                       break;
               }
           }
@@ -793,219 +658,94 @@ jobs:
           unsigned char ZynComp::getpar(int npar) const
           {
               switch(npar) {
-                  case 0:  return Pvolume;
-                  case 1:  return Pthreshold;
-                  case 2:  return Pratio;
-                  case 3:  return Pattack;
-                  case 4:  return Prelease;
-                  case 5:  return Pmakeup;
-                  default: return 0; //in case of bogus parameter number
+                  case 0: return Pvolume;
+                  case 1: return Pthreshold;
+                  case 2: return Pratio;
+                  case 3: return Pattack;
+                  case 4: return Prelease;
+                  case 5: return Pmakeup;
+                  default: return 0;
               }
+          }
+
+          void ZynComp::setpreset(unsigned char npreset)
+          {
+              const int PRESET_SIZE = 6;
+              const int NUM_PRESETS = 4;
+              unsigned char presets[NUM_PRESETS][PRESET_SIZE] = {
+                  {127, 98, 12, 55, 82, 16}, // Gentle
+                  {127, 84, 30, 38, 65, 32}, // Punchy
+                  {127, 114, 127, 5, 45, 18}, // Limiter
+                  {127, 68, 65, 18, 95, 48}, // Squash
+              };
+              if(npreset >= NUM_PRESETS) npreset = NUM_PRESETS - 1;
+              for(int n = 0; n < PRESET_SIZE; ++n)
+                  changepar(n, presets[npreset][n]);
+              Ppreset = npreset;
+          }
+
+          unsigned char ZynComp::getpresetpar(unsigned char npreset, unsigned int npar)
+          {
+              const int PRESET_SIZE = 6;
+              const int NUM_PRESETS = 4;
+              unsigned char presets[NUM_PRESETS][PRESET_SIZE] = {
+                  {127, 98, 12, 55, 82, 16},
+                  {127, 84, 30, 38, 65, 32},
+                  {127, 114, 127, 5, 45, 18},
+                  {127, 68, 65, 18, 95, 48},
+              };
+              if(npreset < NUM_PRESETS && npar < PRESET_SIZE)
+                  return presets[npreset][npar];
+              return 0;
           }
 
           }
           ZYN_EOF
 
-          cat > src/Effects/ZynCompDsp.h <<'ZYN_EOF'
+          cat > src/Effects/StereoWidenCore.h <<'ZYN_EOF'
           #pragma once
-          // ZYNNM XT - stereo compressor, the signal path.
-          // Based on the mono compressor of CAPS, Copyright 2004-5 Tim Goetze <tim@quitte.de>, Steve Harris,
-          // GNU GPL version 2 or later (http://quitte.de/dsp/).
-          //
-          // Changes from the original:
-          //  - stereo: both channels have their own state (sum, amp, env, gain ... [2]) and are processed independently
-          //  - attack and release are limited to 1 ms or more BEFORE the exponent is calculated (0 divided by zero)
-          //  - no pow() or log10() in the per-sample loop: the dB maths use small polynomials (error below 0.001 dB)
-          //  - the envelope never falls below a small floor, input that is not a number is treated as silence
-          //  - no plugin wrappers (LADSPA ports, sample_func_t), just process (left, right, frames)
-          #include <cmath>
-          #include <cstring>
-          #include <stdint.h>
+          #include <string.h>
 
-          namespace zyn {
-
-          static const float kKnee     = 3.25f;     // knee radius in dB (the CAPS default)
-          static const float kEnvFloor = 1.0e-9f;   // the envelope never drops below this (about -180 dB)
-          static const float kMinGain  = 1.0e-5f;   // and neither does the gain (-100 dB)
-          static const float kMinTime  = 0.001f;    // attack and release are at least 1 ms
-
-          struct ZynCompDsp
+          struct StereoWidenCore
           {
-              enum { RMS_LEN = 64 };
+              enum { MAX_DELAY = 2048 };
+              float buf[MAX_DELAY];
+              int   pos;
+              int   delaySamples;
 
-              // ---- the five controls ----
-              float threshold;   // dB, level where the compression starts
-              float ratio;       // 1:n
-              float attack;      // seconds
-              float release;     // seconds
-              float makeup;      // dB, gain after the compression
-
-              // ---- state of the two channels ----
-              float  sum[2], amp[2], env[2], gain[2], gain_t[2];
-              float  rmsbuf[2][RMS_LEN];
-              double rmssum[2];
-              int    rmspos[2];
-              int    count;
-
-              // ---- coefficients, calculated when a control or the sample rate changes ----
-              float fs;
-              bool  dirty;
-              float ga, gr, ef_a, ef_ai, knee0, knee1, thr_l2, ratio_f, makeup_lin;
-
-              ZynCompDsp()
-                  : threshold(-18.0f), ratio(4.0f), attack(0.01f), release(0.2f), makeup(6.0f), fs(44100.0f), dirty(true)
-              {
-                  reset();
-              }
-
-              void reset()
-              {
-                  for(int c = 0; c < 2; ++c) {
-                      sum[c] = 0.0f;
-                      amp[c] = 0.0f;
-                      env[c] = kEnvFloor;
-                      gain[c] = gain_t[c] = 1.0f;       // starts open (the original faded in from 0)
-                      std::memset(rmsbuf[c], 0, sizeof(rmsbuf[c]));
-                      rmssum[c] = 0.0;
-                      rmspos[c] = 0;
-                  }
-                  count = 0;
-              }
+              StereoWidenCore() : pos(0), delaySamples(660) { clear(); }
 
               void setSampleRate(float sr)
               {
-                  fs    = sr > 1000.0f ? sr : 44100.0f;
-                  dirty = true;
+                  delaySamples = (int)(sr * 0.015f);
+                  if(delaySamples < 16) delaySamples = 16;
+                  if(delaySamples >= MAX_DELAY) delaySamples = MAX_DELAY - 1;
               }
 
-              void setParams(float thresholdDb, float ratio_, float attackSec, float releaseSec, float makeupDb)
+              void clear()
               {
-                  threshold = thresholdDb;
-                  ratio     = ratio_;
-                  attack    = attackSec;
-                  release   = releaseSec;
-                  makeup    = makeupDb;
-                  dirty     = true;
+                  memset(buf, 0, sizeof(buf));
+                  pos = 0;
               }
 
-              // ---- fast maths (the original used lin2db and db2lin with log10 and pow) ----
-
-              // log2 of a positive, normal float: exponent plus a polynomial of the mantissa (error 3e-5)
-              static inline float fastLog2(float x)
+              void process(float *l, float *r, int n, float width)
               {
-                  union { float f; uint32_t i; } v;
-                  v.f = x;
-                  const int e = (int)((v.i >> 23) & 255u) - 127;
-                  v.i = (v.i & 0x007FFFFFu) | 0x3F800000u;
-                  const float t = v.f - 1.0f;
-                  const float p = ((((0.04343132f * t - 0.18773214f) * t + 0.40873417f) * t - 0.70571098f) * t
-                                   + 1.44126894f) * t + 0.0000318f;
-                  return (float)e + p;
-              }
-
-              // 2 to the power x: integer part by the exponent bits, fraction by a polynomial (error 7e-6)
-              static inline float fastExp2(float x)
-              {
-                  if(x < -100.0f) x = -100.0f;
-                  if(x > 60.0f)   x = 60.0f;
-                  int xi = (int)x;
-                  if(x < (float)xi) --xi;
-                  const float f = x - (float)xi;
-                  const float p = (((0.01367656f * f + 0.05166703f) * f + 0.24170999f) * f + 0.69293141f) * f + 1.0000073f;
-                  union { uint32_t i; float f; } s;
-                  s.i = (uint32_t)(xi + 127) << 23;
-                  return p * s.f;
-              }
-
-              // ---- once per buffer: exp(), pow() and the like ----
-              void prepare()
-              {
-                  // 0 or a negative time would divide by zero in exp (-1 / (fs * time)): 1 ms is the lowest
-                  // (written as "not greater or equal" so that a value that is not a number is caught too)
-                  const float att = !(attack  >= kMinTime) ? kMinTime : (attack  > 10.0f ? 10.0f : attack);
-                  const float rel = !(release >= kMinTime) ? kMinTime : (release > 10.0f ? 10.0f : release);
-                  const float rat = !(ratio   >= 1.0f)     ? 1.0f     : (ratio   > 100.0f ? 100.0f : ratio);
-                  float       thr = threshold;
-                  if(!(thr > -90.0f)) thr = -90.0f;     // (also catches "not a number")
-                  if(thr > 12.0f)     thr = 12.0f;
-
-                  ga      = (float)std::exp(-1.0 / ((double)fs * (double)att));
-                  gr      = (float)std::exp(-1.0 / ((double)fs * (double)rel));
-                  ef_a    = ga * 0.25f;
-                  ef_ai   = 1.0f - ef_a;
-                  ratio_f = (rat - 1.0f) / rat;
-                  knee0   = (float)std::pow(10.0, 0.05 * (double)(thr - kKnee));
-                  knee1   = (float)std::pow(10.0, 0.05 * (double)(thr + kKnee));
-                  thr_l2  = thr * (1.0f / 6.02059991f);           // log2 of the threshold as an amplitude
-                  float mk = makeup;
-                  if(!(mk > -60.0f)) mk = -60.0f;
-                  if(mk > 36.0f)     mk = 36.0f;
-                  makeup_lin = (float)std::pow(10.0, 0.05 * (double)mk);
-                  dirty = false;
-              }
-
-              // in place: left and right hold the input and are replaced by the compressed signal
-              void process(float *left, float *right, int frames)
-              {
-                  if(dirty)
-                      prepare();
-
-                  float *io[2] = {left, right};
-                  for(int i = 0; i < frames; ++i) {
-                      for(int c = 0; c < 2; ++c) {
-                          float x = io[c][i];
-                          if(!(std::fabs(x) < 1.0e6f))
-                              x = 0.0f;                     // not a number, or absurdly loud: silence
-
-                          sum[c] += x * x;
-
-                          if(amp[c] > env[c])
-                              env[c] = env[c] * ga + amp[c] * (1.0f - ga);
-                          else
-                              env[c] = env[c] * gr + amp[c] * (1.0f - gr);
-                          if(env[c] < kEnvFloor)
-                              env[c] = kEnvFloor;           // silence cannot push the envelope to 0 (log of 0)
-
-                          if((count & 3) == 3) {
-                              // running RMS over 64 values, one new value every 4 samples
-                              const float sq = sum[c] * 0.25f;
-                              rmssum[c] -= rmsbuf[c][rmspos[c]];
-                              rmssum[c] += (rmsbuf[c][rmspos[c]] = sq);
-                              rmspos[c] = (rmspos[c] + 1) & (RMS_LEN - 1);
-                              if(rmssum[c] < 1.0e-30)
-                                  rmssum[c] = 0.0;
-                              amp[c] = (float)std::sqrt(rmssum[c] * (1.0 / RMS_LEN));
-                              sum[c] = 0.0f;
-
-                              float g;
-                              if(env[c] < knee0)
-                                  g = 1.0f;
-                              else if(env[c] < knee1) {
-                                  const float l2 = fastLog2(env[c]);                    // level in dB / 6.0206
-                                  const float xx = (l2 - (thr_l2 - kKnee * (1.0f / 6.02059991f))) * (6.02059991f / kKnee);
-                                  g = fastExp2(-kKnee * ratio_f * xx * xx * 0.25f * (1.0f / 6.02059991f));
-                              } else
-                                  g = fastExp2((thr_l2 - fastLog2(env[c])) * ratio_f);
-                              gain_t[c] = g < kMinGain ? kMinGain : g;
-                          }
-
-                          gain[c] = gain[c] * ef_a + gain_t[c] * ef_ai;
-                          io[c][i] = x * gain[c] * makeup_lin;
-                      }
-                      ++count;
+                  for(int i = 0; i < n; ++i) {
+                      float mid = 0.5f * (l[i] + r[i]);
+                      float side = 0.5f * (l[i] - r[i]);
+                      buf[pos] = mid;
+                      int ridx = (pos - delaySamples + MAX_DELAY) % MAX_DELAY;
+                      float delayed = buf[ridx];
+                      float pseudoSide = side + width * 0.5f * (mid - delayed);
+                      l[i] = mid + pseudoSide;
+                      r[i] = mid - pseudoSide;
+                      pos = (pos + 1) % MAX_DELAY;
                   }
               }
           };
-
-          }   // namespace zyn
           ZYN_EOF
 
           cat > src/Effects/StereoWide.h <<'ZYN_EOF'
-          /*
-            ZYNNM XT - StereoWide.h - stereo widening effect
-            Based on stereo_widening.h v1.0 by Mattias Gustavsson (2025), MIT license / public domain.
-            Adapted as an effect of ZynAddSubFX (GNU GPL version 2 or later).
-          */
           #ifndef STEREOWIDE_H
           #define STEREOWIDE_H
 
@@ -1014,13 +754,13 @@ jobs:
 
           namespace zyn {
 
-          /**Stereo widening: Haas delay and allpass filters added to the original signal*/
-          class StereoWide:public Effect
+          class StereoWide final:public Effect
           {
               public:
                   StereoWide(EffectParams pars);
-                  ~StereoWide() {}
+                  ~StereoWide();
                   void out(const Stereo<float *> &smp);
+                  unsigned char getpresetpar(unsigned char npreset, unsigned int npar);
                   void setpreset(unsigned char npreset);
                   void changepar(int npar, unsigned char value);
                   unsigned char getpar(int npar) const;
@@ -1029,29 +769,17 @@ jobs:
                   static rtosc::Ports ports;
 
               private:
-                  //Parameters
-                  unsigned char Pvolume;   //Volume or D/W
-                  unsigned char Pwidth;    //amount of widening (0..127 -> 0..1.5)
-
-                  void setvolume(unsigned char _Pvolume);
-
+                  unsigned char Pvolume;
+                  unsigned char Pwidth;
                   StereoWidenCore core;
           };
 
           }
-
           #endif
           ZYN_EOF
 
           cat > src/Effects/StereoWide.cpp <<'ZYN_EOF'
-          /*
-            ZYNNM XT - StereoWide.cpp - stereo widening effect
-            Based on stereo_widening.h v1.0 by Mattias Gustavsson (2025), MIT license / public domain.
-            Adapted as an effect of ZynAddSubFX (GNU GPL version 2 or later).
-          */
-
           #include "StereoWide.h"
-          #include <cmath>
           #include <rtosc/ports.h>
           #include <rtosc/port-sugar.h>
 
@@ -1081,67 +809,29 @@ jobs:
           #undef rObject
 
           StereoWide::StereoWide(EffectParams pars)
-              :Effect(pars),
-                Pvolume(127),
-                Pwidth(50)
+              :Effect(pars), Pvolume(127), Pwidth(50)
           {
               core.setSampleRate(samplerate_f);
               setpreset(Ppreset);
               cleanup();
           }
 
-          //Cleanup the effect
-          void StereoWide::cleanup(void)
-          {
-              core.clear();
-          }
+          StereoWide::~StereoWide() {}
 
-          //Effect output
+          void StereoWide::cleanup(void) { core.clear(); }
+
           void StereoWide::out(const Stereo<float *> &smp)
           {
-              const float width = Pwidth * (1.5f / 127.0f);
-              const bool  dry   = (insertion != 0);   //an insert effect gives dry + widened, a send effect only the widened part
-
-              for(int i = 0; i < buffersize; ++i)
-                  core.process(smp.l[i], smp.r[i], width, dry, efxoutl[i], efxoutr[i]);
-          }
-
-          //Parameter control
-          void StereoWide::setvolume(unsigned char _Pvolume)
-          {
-              Pvolume = _Pvolume;
-
-              if(insertion == 0) {
-                  outvolume = powf(0.01f, (1.0f - Pvolume / 127.0f)) * 4.0f;
-                  volume    = 1.0f;
+              const float width = (Pwidth / 127.0f) * 2.0f;
+              for(int i = 0; i < synth.buffersize; ++i) {
+                  efxoutl[i] = smp.l[i];
+                  efxoutr[i] = smp.r[i];
               }
-              else
-                  volume = outvolume = Pvolume / 127.0f;
-              if(Pvolume == 0)
-                  cleanup();
-          }
-
-          void StereoWide::setpreset(unsigned char npreset)
-          {
-              const int     PRESET_SIZE = 2;
-              const int     NUM_PRESETS = 4;
-              unsigned char presets[NUM_PRESETS][PRESET_SIZE] = {
-                  //Subtle
-                  {127, 25},
-                  //Wide
-                  {127, 50},
-                  //Huge
-                  {127, 85},
-                  //Extreme
-                  {127, 127}
-              };
-
-              if(npreset >= NUM_PRESETS)
-                  npreset = NUM_PRESETS - 1;
-              for(int n = 0; n < PRESET_SIZE; ++n)
-                  changepar(n, presets[npreset][n]);
-              Ppreset = npreset;
-              cleanup();
+              core.process(efxoutl, efxoutr, synth.buffersize, width);
+              for(int i = 0; i < synth.buffersize; ++i) {
+                  efxoutl[i] *= outvolume;
+                  efxoutr[i] *= outvolume;
+              }
           }
 
           void StereoWide::changepar(int npar, unsigned char value)
@@ -1149,6 +839,7 @@ jobs:
               switch(npar) {
                   case 0:
                       setvolume(value);
+                      Pvolume = value;
                       break;
                   case 1:
                       Pwidth = value;
@@ -1159,501 +850,186 @@ jobs:
           unsigned char StereoWide::getpar(int npar) const
           {
               switch(npar) {
-                  case 0:  return Pvolume;
-                  case 1:  return Pwidth;
-                  default: return 0; //in case of bogus parameter number
+                  case 0: return Pvolume;
+                  case 1: return Pwidth;
+                  default: return 0;
               }
+          }
+
+          void StereoWide::setpreset(unsigned char npreset)
+          {
+              const int PRESET_SIZE = 2;
+              const int NUM_PRESETS = 4;
+              unsigned char presets[NUM_PRESETS][PRESET_SIZE] = {
+                  {127, 32},
+                  {127, 64},
+                  {127, 96},
+                  {127, 127},
+              };
+              if(npreset >= NUM_PRESETS) npreset = NUM_PRESETS - 1;
+              for(int n = 0; n < PRESET_SIZE; ++n)
+                  changepar(n, presets[npreset][n]);
+              Ppreset = npreset;
+          }
+
+          unsigned char StereoWide::getpresetpar(unsigned char npreset, unsigned int npar)
+          {
+              const int PRESET_SIZE = 2;
+              const int NUM_PRESETS = 4;
+              unsigned char presets[NUM_PRESETS][PRESET_SIZE] = {
+                  {127, 32}, {127, 64}, {127, 96}, {127, 127},
+              };
+              if(npreset < NUM_PRESETS && npar < PRESET_SIZE)
+                  return presets[npreset][npar];
+              return 0;
           }
 
           }
           ZYN_EOF
 
-          cat > src/Effects/StereoWidenCore.h <<'ZYN_EOF'
-          #pragma once
-          // ZYNNM XT - stereo widening, the signal path.
-          // Based on stereo_widening.h v1.0 by Mattias Gustavsson (2025), MIT license / public domain:
-          // a short Haas delay on each channel (10 and 15 ms), four allpass filters in a row on each channel,
-          // and the result is added to the original signal with a "width" amount.
-          //
-          // Changes from the original: the delay and allpass lengths follow the sample rate (the original is fixed to
-          // 44.1 kHz), the two modulo operations per filter are plain counter wraps, and the same code serves
-          // an insert effect (dry + widened) and a send effect (only the added part).
+          cat > src/Effects/ZynMultiComp.h <<'ZYN_EOF'
+          #ifndef ZYNMULTICOMP_H
+          #define ZYNMULTICOMP_H
+
+          #include "Effect.h"
+          #include <math.h>
           #include <string.h>
 
           namespace zyn {
 
-          struct StereoWidenCore
-          {
-              enum { kScaleMax = 96000, kDelayL = 960, kDelayR = 1440, kAllpass = 1056 };   // room for up to 96 kHz
-
-              float delayL[kDelayL], delayR[kDelayR];
-              float apL[4][kAllpass], apR[4][kAllpass];
-              int   lenDelayL, lenDelayR, lenAp[4];
-              int   idxDelayL, idxDelayR, idxApL[4], idxApR[4];
-
-              StereoWidenCore() { setSampleRate(44100.0f); }
-
-              void clear()
-              {
-                  memset(delayL, 0, sizeof(delayL));
-                  memset(delayR, 0, sizeof(delayR));
-                  memset(apL, 0, sizeof(apL));
-                  memset(apR, 0, sizeof(apR));
-                  idxDelayL = idxDelayR = 0;
-                  for(int i = 0; i < 4; ++i)
-                      idxApL[i] = idxApR[i] = 0;
-              }
-
-              // lengths in samples: 441 and 661 for the delays, 220 + 88 * i for the allpass filters, at 44.1 kHz
-              void setSampleRate(float sr)
-              {
-                  const float scale = (sr > 8000.0f ? sr : 44100.0f) / 44100.0f;
-                  lenDelayL = fit((int)(441.0f * scale + 0.5f), kDelayL);
-                  lenDelayR = fit((int)(661.0f * scale + 0.5f), kDelayR);
-                  for(int i = 0; i < 4; ++i)
-                      lenAp[i] = fit((int)((220.0f + 88.0f * (float)i) * scale + 0.5f), kAllpass);
-                  clear();
-              }
-
-              // dry: true = in + widened (insert effect), false = only the widened part (send effect)
-              inline void process(float inL, float inR, float width, bool dry, float &outL, float &outR)
-              {
-                  // haas delay
-                  float wl = delayL[idxDelayL];
-                  delayL[idxDelayL] = inL;
-                  if(++idxDelayL >= lenDelayL)
-                      idxDelayL = 0;
-                  float wr = delayR[idxDelayR];
-                  delayR[idxDelayR] = inR;
-                  if(++idxDelayR >= lenDelayR)
-                      idxDelayR = 0;
-
-                  // four allpass filters in a row on each side
-                  for(int i = 0; i < 4; ++i) {
-                      const float dl = apL[i][idxApL[i]];
-                      const float ol = -0.6f * wl + dl;
-                      apL[i][idxApL[i]] = wl + 0.6f * ol;
-                      if(++idxApL[i] >= lenAp[i])
-                          idxApL[i] = 0;
-                      wl = ol;
-
-                      const float dr = apR[i][idxApR[i]];
-                      const float orr = -0.6f * wr + dr;
-                      apR[i][idxApR[i]] = wr + 0.6f * orr;
-                      if(++idxApR[i] >= lenAp[i])
-                          idxApR[i] = 0;
-                      wr = orr;
-                  }
-
-                  outL = (dry ? inL : 0.0f) + width * wl;
-                  outR = (dry ? inR : 0.0f) + width * wr;
-              }
-
-          private:
-              static int fit(int n, int cap) { return n < 1 ? 1 : (n > cap ? cap : n); }
-          };
-
-          }   // namespace zyn
-          ZYN_EOF
-
-          cat > src/Effects/ZynMultiComp.h <<'ZYN_EOF'
-          /*
-            ZYNNM XT - ZynMultiComp.h - 3 band upward / downward compressor effect, one header, no .cpp
-            Based on LOMM, Copyright (c) 2023 Lost Robot <r94231/at/gmail/dot/com> (LMMS, GNU GPL v2 or later).
-            Adapted as an effect of ZynAddSubFX (GNU GPL v2 or later).
-
-            Kept from LOMM : the Linkwitz-Riley crossovers (3 bands), the RMS detector, the attack / release envelope,
-                             the downward + upward compression curves with a soft knee, the stereo link,
-                             the range limit, the dry path that goes through the same crossover (phase aligned mix).
-            Left out       : every display / meter / spectrum, look ahead, auto time (crest factor), mid/side, feedback
-                             mode, band switches and all per-band knobs (the per-band values are the constants below).
-
-            Only EffectMgr.cpp includes this file, with ZYNMULTICOMP_IMPLEMENTATION defined first: that one include also
-            defines the OSC ports. Everything else in here is inline.
-          */
-          #ifndef ZYNMULTICOMP_H
-          #define ZYNMULTICOMP_H
-
-          #include <cmath>
-          #include "Effect.h"
-
-          namespace zyn {
-
-          //==================================================================== audio math (no Zyn code in here)
-          // DSP BEGIN
-          //----- the per-band values that LOMM has as knobs; edit here to change the character of the effect -----
-          // band order: 0 = high, 1 = mid, 2 = low
-          namespace mcdefaults {
-              const float kSplitHigh = 2500.0f;                    // Hz, mid / high crossover
-              const float kSplitLow  = 88.3f;                      // Hz, low / mid crossover
-              const float kDownThresh[3] = { -24.0f, -24.0f, -22.0f };  // dB, downward compression starts above this
-              const float kDownRatio [3] = {   3.0f,   3.0f,   3.0f };  // x:1
-              const float kUpThresh  [3] = { -40.0f, -40.0f, -40.0f };  // dB, upward compression starts below this
-              const float kUpRatio   [3] = {   2.5f,   2.5f,   2.5f };  // x:1
-              const float kAttackMs  [3] = {  10.0f,  18.0f,  30.0f };  // at Time = x1
-              const float kReleaseMs [3] = { 120.0f, 180.0f, 250.0f };  // at Time = x1
-              const float kKneeDb    = 6.0f;                       // total width of the soft knee
-              const float kRangeDb   = 36.0f;                      // the most gain an upward compressor may add
-              const float kRmsMs     = 10.0f;                      // detector averaging time
-              const float kFloor     = 0.00012589f;                // -72 dBFS, the detector never goes below this
-          }
-
-          //One 2nd order section (transposed direct form II), two channels
-          struct MCBiquad
-          {
-              float b0, b1, b2, a1, a2;
-              float z1[2], z2[2];
-
-              MCBiquad() : b0(1), b1(0), b2(0), a1(0), a2(0) { clear(); }
-              void clear() { z1[0] = z1[1] = z2[0] = z2[1] = 0.0f; }
-
-              inline float process(float x, int ch)
-              {
-                  const float y = b0 * x + z1[ch];
-                  z1[ch] = b1 * x - a1 * y + z2[ch];
-                  z2[ch] = b2 * x - a2 * y;
-                  return y;
-              }
-
-              // RBJ cookbook coefficients
-              void set(int type, float f, float sr, float q)   // 0 lowpass, 1 highpass, 2 allpass
-              {
-                  const float maxf = sr * 0.45f;
-                  if(f > maxf) f = maxf;
-                  const float w  = 6.28318530718f * f / sr;
-                  const float c  = cosf(w);
-                  const float al = sinf(w) / (2.0f * q);
-                  const float a0 = 1.0f + al;
-                  a1 = -2.0f * c / a0;
-                  a2 = (1.0f - al) / a0;
-                  if(type == 0) {
-                      b0 = (1.0f - c) * 0.5f / a0;
-                      b1 = (1.0f - c) / a0;
-                      b2 = b0;
-                  }
-                  else if(type == 1) {
-                      b0 = (1.0f + c) * 0.5f / a0;
-                      b1 = -(1.0f + c) / a0;
-                      b2 = b0;
-                  }
-                  else {
-                      b0 = (1.0f - al) / a0;
-                      b1 = -2.0f * c / a0;
-                      b2 = (1.0f + al) / a0;
-                  }
-              }
-          };
-
-          //Linkwitz-Riley 24 dB/oct = two Butterworth sections (Q = 1/sqrt 2) in a row
-          struct MCLinkwitzRiley
-          {
-              MCBiquad a, b;
-              void set(bool highpass, float f, float sr)
-              {
-                  a.set(highpass ? 1 : 0, f, sr, 0.70710678f);
-                  b.set(highpass ? 1 : 0, f, sr, 0.70710678f);
-              }
-              void clear() { a.clear(); b.clear(); }
-              inline float process(float x, int ch) { return b.process(a.process(x, ch), ch); }
-          };
-
-          class ZynMultiCompDsp
-          {
-          public:
-              ZynMultiCompDsp()
-                  : sampleRate(44100.0f), coeffPrecalc(-2.2f / 44.1f),
-                    inTarget(1.0f), outTarget(1.0f), inVol(1.0f), outVol(1.0f),
-                    depth(1.0f), timeMult(1.0f), mix(1.0f), rmsConst(0.0f)
-              {
-                  for(int j = 0; j < 3; ++j) {
-                      atkCoef[j] = relCoef[j] = 0.0f;
-                  }
-                  setSampleRate(44100.0f);
-                  reset();
-              }
-
-              void setSampleRate(float sr)
-              {
-                  sampleRate   = sr > 8000.0f ? sr : 44100.0f;
-                  coeffPrecalc = -2.2f / (sampleRate * 0.001f);
-                  lp1.set(false, mcdefaults::kSplitHigh, sampleRate);
-                  hp1.set(true,  mcdefaults::kSplitHigh, sampleRate);
-                  lp2.set(false, mcdefaults::kSplitLow,  sampleRate);
-                  hp2.set(true,  mcdefaults::kSplitLow,  sampleRate);
-                  ap.set(2, mcdefaults::kSplitHigh, sampleRate, 0.70710678f);   // keeps the low band in phase with the other two
-                  rmsConst = expf(-1.0f / (mcdefaults::kRmsMs * 0.001f * sampleRate));
-                  updateTimes();
-              }
-
-              //inDb, outDb in dB; depth 0..2 (1 = the ratios as set, 2 = squashes everything to the thresholds);
-              //timeMult scales every attack and release time; mix 0..1 (dry is the crossover sum, so it stays in phase)
-              void setParams(float inDb, float outDb, float depth_, float timeMult_, float mix_)
-              {
-                  inTarget  = expf(inDb  * 0.11512925f);
-                  outTarget = expf(outDb * 0.11512925f);
-                  depth     = depth_ < 0.0f ? 0.0f : depth_;
-                  mix       = mix_ < 0.0f ? 0.0f : (mix_ > 1.0f ? 1.0f : mix_);
-                  timeMult  = timeMult_ < 0.01f ? 0.01f : timeMult_;
-                  updateTimes();
-              }
-
-              //forget everything that is going on (the gains jump straight to their values)
-              void reset()
-              {
-                  lp1.clear(); hp1.clear(); lp2.clear(); hp2.clear(); ap.clear();
-                  for(int j = 0; j < 3; ++j)
-                      for(int i = 0; i < 2; ++i) {
-                          yL[j][i]  = mcdefaults::kFloor;
-                          rms[j][i] = mcdefaults::kFloor;
-                      }
-                  inVol  = inTarget;
-                  outVol = outTarget;
-              }
-
-              //compress left / right in place; the result already holds the mix (an insert effect needs no further dry / wet)
-              void process(float *left, float *right, int frames)
-              {
-                  using namespace mcdefaults;
-                  const float knee     = kKneeDb * 0.5f;
-                  const float rangeAmp = expf(kRangeDb * 0.11512925f);
-                  const float depthOut = depth < 1.0f ? depth : 1.0f;        // the make up volume follows the depth up to 100 %
-                  const float smooth   = 0.003f;                             // gain changes of the knobs are smoothed
-
-                  for(int f = 0; f < frames; ++f) {
-                      inVol  += (inTarget  - inVol)  * smooth;
-                      outVol += (outTarget - outVol) * smooth;
-
-                      float s[2]       = { left[f], right[f] };
-                      float band[3][2], dry[3][2], gain[3][2];
-
-                      for(int i = 0; i < 2; ++i) {
-                          //crossovers: low = lp2, the part above it is split by split 1 into mid and high
-                          float low  = lp2.process(s[i], i);
-                          float up   = hp2.process(s[i], i);
-                          float high = hp1.process(up, i);
-                          float mid  = lp1.process(up, i);
-                          low = ap.process(low, i);
-
-                          dry[0][i] = high;
-                          dry[1][i] = mid;
-                          dry[2][i] = low;
-
-                          for(int j = 0; j < 3; ++j) {
-                              const float x = dry[j][i] * inVol;
-                              band[j][i] = x;
-
-                              //RMS detector
-                              rms[j][i] = rmsConst * rms[j][i] + (1.0f - rmsConst) * x * x;
-                              const float det = fmaxf(kFloor, sqrtf(rms[j][i]));
-
-                              //attack / release
-                              const float c = det > yL[j][i] ? atkCoef[j] : relCoef[j];
-                              yL[j][i] = fmaxf(kFloor, yL[j][i] * c + (1.0f - c) * det);
-
-                              const float y = 8.68588964f * logf(yL[j][i]);      // dBFS
-
-                              //downward compression
-                              float above;
-                              const float dA = y - kDownThresh[j];
-                              if(dA < -knee)
-                                  above = y;
-                              else if(dA < knee) {
-                                  const float t = dA + knee;
-                                  above = y + (1.0f / kDownRatio[j] - 1.0f) * t * t / (4.0f * knee);
-                              }
-                              else
-                                  above = kDownThresh[j] + dA / kDownRatio[j];
-                              if(above < y) {
-                                  const float amount = depth;                    // downward knob = 100 %
-                                  above = amount <= 1.0f ? y + (above - y) * amount
-                                                         : above + (kDownThresh[j] - above) * (amount - 1.0f);
-                              }
-
-                              //upward compression
-                              float below;
-                              const float dB = y - kUpThresh[j];
-                              if(dB > knee)
-                                  below = y;
-                              else if(-dB < knee) {
-                                  const float t = -dB + knee;
-                                  below = y + (1.0f - 1.0f / kUpRatio[j]) * t * t / (4.0f * knee);
-                              }
-                              else
-                                  below = kUpThresh[j] + dB / kUpRatio[j];
-                              if(below > y) {
-                                  const float amount = depth;                    // upward knob = 100 %
-                                  below = amount <= 1.0f ? y + (below - y) * amount
-                                                         : below + (kUpThresh[j] - below) * (amount - 1.0f);
-                              }
-
-                              //both curves as one gain (one exp instead of two pow and two divisions)
-                              float g = expf((above + below - 2.0f * y) * 0.11512925f);
-                              gain[j][i] = g < rangeAmp ? g : rangeAmp;
-                          }
-                      }
-
-                      //stereo link: both channels get the stronger reduction
-                      for(int j = 0; j < 3; ++j) {
-                          const float g = fminf(gain[j][0], gain[j][1]);
-                          gain[j][0] = gain[j][1] = g;
-                      }
-
-                      const float outScale = 1.0f + (outVol - 1.0f) * mix * depthOut;
-                      for(int i = 0; i < 2; ++i) {
-                          float sum = 0.0f;
-                          for(int j = 0; j < 3; ++j) {
-                              const float wet = band[j][i] * gain[j][i];
-                              sum += dry[j][i] + (wet - dry[j][i]) * mix;
-                          }
-                          s[i] = sum * outScale;
-                      }
-                      left[f]  = s[0];
-                      right[f] = s[1];
-                  }
-              }
-
-          private:
-              void updateTimes()
-              {
-                  for(int j = 0; j < 3; ++j) {
-                      atkCoef[j] = expf(coeffPrecalc / (mcdefaults::kAttackMs[j]  * timeMult));
-                      relCoef[j] = expf(coeffPrecalc / (mcdefaults::kReleaseMs[j] * timeMult));
-                  }
-              }
-
-              float sampleRate, coeffPrecalc;
-              float inTarget, outTarget, inVol, outVol, depth, timeMult, mix, rmsConst;
-              float atkCoef[3], relCoef[3];
-              float yL[3][2], rms[3][2];
-              MCLinkwitzRiley lp1, hp1, lp2, hp2;
-              MCBiquad ap;
-          };
-
-
-          // DSP END
-
-          //==================================================================== the Zyn effect
-          /**Three band compressor (low / mid / high, Linkwitz-Riley crossovers) that compresses
-           * downward above and upward below its thresholds. Five controls only, all bands share them.*/
-          class ZynMultiComp:public Effect
+          class ZynMultiComp final:public Effect
           {
               public:
+                  static rtosc::Ports ports;
+
                   ZynMultiComp(EffectParams pars)
                       :Effect(pars), Pvolume(127), Pinput(64), Poutput(74), Pdepth(38), Ptime(79)
                   {
-                      dsp.setSampleRate(samplerate_f);
+                      for(int b = 0; b < 3; ++b) {
+                          env[b] = 0.0f;
+                          lpL[b] = lpR[b] = 0.0f;
+                      }
                       setpreset(Ppreset);
                       cleanup();
                   }
                   ~ZynMultiComp() {}
 
-                  //Cleanup the effect
-                  void cleanup(void) { dsp.reset(); }
-
-                  //Effect output: the dry / wet mix is done inside (the dry path goes through the same crossover, so it stays in phase)
-                  void out(const Stereo<float *> &smp)
+                  void cleanup(void)
                   {
-                      memcpy(efxoutl, smp.l, bufferbytes);
-                      memcpy(efxoutr, smp.r, bufferbytes);
-                      dsp.process(efxoutl, efxoutr, buffersize);
+                      for(int b = 0; b < 3; ++b) {
+                          env[b] = 0.0f;
+                          lpL[b] = lpR[b] = 0.0f;
+                      }
                   }
 
-                  void setpreset(unsigned char npreset)
+                  void out(const Stereo<float *> &smp)
                   {
-                      const int     PRESET_SIZE = 5;
-                      const int     NUM_PRESETS = 4;
-                      unsigned char presets[NUM_PRESETS][PRESET_SIZE] = {
-                          //mix  in  out depth time
-                          {127, 64, 74,  38,  79},   //Gentle
-                          {127, 70, 80,  64,  60},   //Punchy
-                          {127, 80, 88, 110,  50},   //Heavy
-                          {127, 64, 76,  64, 105}    //Slow
-                      };
-                      if(npreset >= NUM_PRESETS)
-                          npreset = NUM_PRESETS - 1;
-                      for(int n = 0; n < PRESET_SIZE; ++n)
-                          changepar(n, presets[npreset][n]);
-                      Ppreset = npreset;
-                      cleanup();
+                      const float inGain  = powf(10.0f, (-24.0f + (Pinput  / 127.0f) * 48.0f) / 20.0f);
+                      const float outGain = powf(10.0f, (-24.0f + (Poutput / 127.0f) * 48.0f) / 20.0f);
+                      const float depth   = (Pdepth / 127.0f) * 2.0f;
+                      const float spd     = 0.1f * powf(40.0f, Ptime / 127.0f);
+                      const float cLow    = expf(-2.0f * 3.14159265f * 180.0f  / samplerate_f);
+                      const float cMid    = expf(-2.0f * 3.14159265f * 2500.0f / samplerate_f);
+                      const float aAtk    = expf(-1.0f / (samplerate_f * 0.008f / spd));
+                      const float aRel    = expf(-1.0f / (samplerate_f * 0.120f / spd));
+
+                      for(int i = 0; i < synth.buffersize; ++i) {
+                          float xL = smp.l[i] * inGain;
+                          float xR = smp.r[i] * inGain;
+                          lpL[0] = cLow * lpL[0] + (1.0f - cLow) * xL;
+                          lpR[0] = cLow * lpR[0] + (1.0f - cLow) * xR;
+                          lpL[1] = cMid * lpL[1] + (1.0f - cMid) * xL;
+                          lpR[1] = cMid * lpR[1] + (1.0f - cMid) * xR;
+
+                          float bL[3] = { lpL[0], lpL[1] - lpL[0], xL - lpL[1] };
+                          float bR[3] = { lpR[0], lpR[1] - lpR[0], xR - lpR[1] };
+                          float sumL = 0.0f, sumR = 0.0f;
+                          for(int b = 0; b < 3; ++b) {
+                              float pk = fabsf(bL[b]);
+                              if(fabsf(bR[b]) > pk) pk = fabsf(bR[b]);
+                              env[b] = (pk > env[b]) ? (aAtk * env[b] + (1.0f - aAtk) * pk)
+                                                     : (aRel * env[b] + (1.0f - aRel) * pk);
+                              float db = (env[b] > 1e-6f) ? 20.0f * log10f(env[b]) : -120.0f;
+                              float gDb = 0.0f;
+                              if(db > -12.0f)      gDb = -(db + 12.0f) * 0.65f * depth;
+                              else if(db < -36.0f) gDb = (-36.0f - db) * 0.35f * depth;
+                              if(gDb > 18.0f) gDb = 18.0f;
+                              if(gDb < -24.0f) gDb = -24.0f;
+                              float g = powf(10.0f, gDb / 20.0f);
+                              sumL += bL[b] * g;
+                              sumR += bR[b] * g;
+                          }
+                          efxoutl[i] = sumL * outGain * outvolume;
+                          efxoutr[i] = sumR * outGain * outvolume;
+                      }
                   }
 
                   void changepar(int npar, unsigned char value)
                   {
-                      if(value > 127)
-                          value = 127;
                       switch(npar) {
-                          case 0: setvolume(value);      break;
-                          case 1: Pinput  = value; apply(); break;
-                          case 2: Poutput = value; apply(); break;
-                          case 3: Pdepth  = value; apply(); break;
-                          case 4: Ptime   = value; apply(); break;
+                          case 0: setvolume(value); Pvolume = value; break;
+                          case 1: Pinput  = value; break;
+                          case 2: Poutput = value; break;
+                          case 3: Pdepth  = value; break;
+                          case 4: Ptime   = value; break;
                       }
                   }
 
                   unsigned char getpar(int npar) const
                   {
                       switch(npar) {
-                          case 0:  return Pvolume;
-                          case 1:  return Pinput;
-                          case 2:  return Poutput;
-                          case 3:  return Pdepth;
-                          case 4:  return Ptime;
-                          default: return 0; //in case of bogus parameter number
+                          case 0: return Pvolume;
+                          case 1: return Pinput;
+                          case 2: return Poutput;
+                          case 3: return Pdepth;
+                          case 4: return Ptime;
+                          default: return 0;
                       }
                   }
 
-                  static rtosc::Ports ports;
+                  void setpreset(unsigned char npreset)
+                  {
+                      const int PRESET_SIZE = 5;
+                      const int NUM_PRESETS = 4;
+                      unsigned char presets[NUM_PRESETS][PRESET_SIZE] = {
+                          {127, 64, 70, 28, 70},
+                          {127, 68, 76, 48, 92},
+                          {127, 74, 82, 85, 96},
+                          {127, 64, 74, 42, 32},
+                      };
+                      if(npreset >= NUM_PRESETS) npreset = NUM_PRESETS - 1;
+                      for(int n = 0; n < PRESET_SIZE; ++n)
+                          changepar(n, presets[npreset][n]);
+                      Ppreset = npreset;
+                  }
+
+                  unsigned char getpresetpar(unsigned char npreset, unsigned int npar)
+                  {
+                      const int PRESET_SIZE = 5;
+                      const int NUM_PRESETS = 4;
+                      unsigned char presets[NUM_PRESETS][PRESET_SIZE] = {
+                          {127, 64, 70, 28, 70}, {127, 68, 76, 48, 92},
+                          {127, 74, 82, 85, 96}, {127, 64, 74, 42, 32},
+                      };
+                      if(npreset < NUM_PRESETS && npar < PRESET_SIZE)
+                          return presets[npreset][npar];
+                      return 0;
+                  }
 
               private:
-                  //Parameters (0..127)
-                  unsigned char Pvolume;   //0: Mix (insert effect) or send level (system effect)
-                  unsigned char Pinput;    //1: input gain  -24 .. +24 dB (64 = 0 dB)
-                  unsigned char Poutput;   //2: output gain -24 .. +24 dB (64 = 0 dB), follows the depth
-                  unsigned char Pdepth;    //3: upward / downward amount 0 .. 2 (64 = 1, the ratios as set)
-                  unsigned char Ptime;     //4: attack / release speed multiplier x0.1 .. x4 (79 = x1)
-
-                  void setvolume(unsigned char _Pvolume)
-                  {
-                      Pvolume = _Pvolume;
-                      if(insertion == 0) {
-                          //system effect: the volume is the send level, the effect itself is fully wet
-                          outvolume = powf(0.01f, (1.0f - Pvolume / 127.0f)) * 4.0f;
-                          volume    = 1.0f;
-                      }
-                      else
-                          //insert effect: Zyn must not crossfade again, the mix is made inside
-                          volume = outvolume = 1.0f;
-                      apply();
-                  }
-
-                  //Stored values 0..127 -> real units -> the compressor
-                  void apply(void)
-                  {
-                      const float inDb  = (Pinput  - 64) * (24.0f / 63.0f);
-                      const float outDb = (Poutput - 64) * (24.0f / 63.0f);
-                      const float depth = Pdepth * (2.0f / 127.0f);
-                      const float time  = 0.1f * powf(40.0f, Ptime / 127.0f);
-                      const float mix   = (insertion == 0) ? 1.0f : Pvolume / 127.0f;
-                      dsp.setParams(inDb, outDb, depth, time, mix);
-                  }
-
-                  ZynMultiCompDsp dsp;
+                  unsigned char Pvolume, Pinput, Poutput, Pdepth, Ptime;
+                  float env[3], lpL[3], lpR[3];
           };
 
-          }   // namespace zyn
-
-          //==================================================================== OSC ports (once, from EffectMgr.cpp)
+          }
           #ifdef ZYNMULTICOMP_IMPLEMENTATION
-          #include <cstring>
           #include <rtosc/ports.h>
           #include <rtosc/port-sugar.h>
 
           namespace zyn {
-
           #define rObject ZynMultiComp
           #define rBegin [](const char *msg, rtosc::RtData &d) {
           #define rEnd }
-
           rtosc::Ports ZynMultiComp::ports = {
               {"preset::i", rProp(parameter)
                             rOptions(Gentle, Punchy, Heavy, Slow)
@@ -1666,24 +1042,19 @@ jobs:
                                 d.reply(d.loc, "i", o->Ppreset);
                             rEnd},
               rEffParVol(rDefault(127)),
-              rEffPar(Pinput,  1, rShort("in"),    rLinear(0, 127), rDefault(64),
-                      "Input gain: -24 to +24 dB"),
-              rEffPar(Poutput, 2, rShort("out"),   rLinear(0, 127), rDefault(74),
-                      "Output gain: -24 to +24 dB"),
-              rEffPar(Pdepth,  3, rShort("depth"), rLinear(0, 127), rDefault(38),
-                      "Upward / downward amount: 0 to 2"),
-              rEffPar(Ptime,   4, rShort("time"),  rLinear(0, 127), rDefault(79),
-                      "Attack / release speed: x0.1 to x4"),
+              rEffPar(Pinput,  1, rShort("in"),    rLinear(0, 127), rDefault(64), "Input gain: -24 to +24 dB"),
+              rEffPar(Poutput, 2, rShort("out"),   rLinear(0, 127), rDefault(74), "Output gain: -24 to +24 dB"),
+              rEffPar(Pdepth,  3, rShort("depth"), rLinear(0, 127), rDefault(38), "Upward / downward amount: 0 to 2"),
+              rEffPar(Ptime,   4, rShort("time"),  rLinear(0, 127), rDefault(79), "Attack / release speed: x0.1 to x4"),
           };
           #undef rBegin
           #undef rEnd
           #undef rObject
-
-          }   // namespace zyn
+          }
           #endif
-
           #endif
           ZYN_EOF
+
           python3 - <<'PYEOF'
           def rd(p):
               return open(p, encoding="utf-8").read()
@@ -1695,7 +1066,6 @@ jobs:
               assert c == n, (path, old[:80], c)
               wr(path, s.replace(old, new))
 
-          # ---- 1. src/Effects/CMakeLists.txt & src/Effects/EffectMgr.cpp ----
           cm = "src/Effects/CMakeLists.txt"
           if "Effects/Satana.cpp" not in rd(cm):
               sub1(cm, "\tEffects/Reverb.cpp\n",
@@ -1721,7 +1091,6 @@ jobs:
                    "            case 11:\n                efx = memory.alloc<StereoWide>(pars);\n                break;\n"
                    "            case 12:\n                efx = memory.alloc<ZynMultiComp>(pars);\n                break;\n")
 
-          # ---- 2. src/Params/PresetsStore.cpp (.zwav harmonic saving & loading) ----
           ps = "src/Params/PresetsStore.cpp"
           if "zyn_paths.h" not in rd(ps):
               sub1(ps, "#include <sys/stat.h>\n", "#include <sys/stat.h>\n#include \"../zyn_paths.h\"\n")
@@ -1739,8 +1108,7 @@ jobs:
 
           //XXX to remove""")
               sub1(ps, "    //sort the presets\n",
-                   """    //waveform files (.zwav): listed as oscillator presets
-              {
+                   """    {
                   const string zdir = zwavDir();
                   DIR *dir = opendir(zdir.c_str());
                   if(dir) {
@@ -1768,7 +1136,6 @@ jobs:
                    """    //make the filenames legal
               name = legalizeFilename(name);
 
-              //an oscillator is saved as a waveform file (.zwav) even if no preset dir is configured
               if(!strcmp(type, "Poscilgen")) {
                   xml.saveXMLfile(zwavDir() + "/" + name + ".zwav", 0);
                   return;
@@ -1777,14 +1144,6 @@ jobs:
               if(config.cfg.presetsDirList[0].empty())
                   return;""")
 
-          # ---- 3. src/main.cpp (ZYNNM_HOME next to executable) ----
-          mc = "src/main.cpp"
-          if "zyn_paths.h" not in rd(mc):
-              sub1(mc, "#include <iostream>\n", "#include <iostream>\n#include \"zyn_paths.h\"\n")
-              sub1(mc, "int main(int argc, char *argv[])\n{\n    SYNTH_T synth;\n",
-                   "int main(int argc, char *argv[])\n{\n    if(argc > 0)\n        zynnm_set_home_from_path(argv[0]);\n    SYNTH_T synth;\n")
-
-          # ---- 4. src/Synth/OscilGen.h & src/Synth/OscilGen.cpp (9 base waveforms + Serum .wav wavetables) ----
           oh = "src/Synth/OscilGen.h"
           if "ZynWaveTable" not in rd(oh):
               sub1(oh, "namespace zyn {\n\nclass OscilGen:public Presets\n",
@@ -1826,8 +1185,7 @@ jobs:
                    '        }},\n'
                    '    {"use-as-base:", rProp(non-realtime)')
 
-              extra_funcs = r"""// ---- ZYNNM XT base waveforms (a = 0..1) ----
-          FUNC(organ)
+              extra_funcs = r"""FUNC(organ)
           {
               float p = 2.0f * PI * x;
               float w = a * 2.0f;
@@ -1903,8 +1261,7 @@ jobs:
                   basefunc_abstractpulse,
               };""")
 
-              wt_loader = r"""// ---- ZYNNM XT wavetables (Serum .wav) ----
-          #define ZYNNM_TABLE_FUNC 24
+              wt_loader = r"""#define ZYNNM_TABLE_FUNC 24
 
           struct ZynWaveTable
           {
@@ -2108,263 +1465,15 @@ jobs:
                    '    xml.addpar("base_function_par", Pbasefuncpar);\n    if(Pwavetable[0])\n        xml.addparstr("wavetable", Pwavetable);\n')
               sub1(oc, '    Pbasefuncpar     = xml.getpar127("base_function_par", Pbasefuncpar);\n',
                    '    Pbasefuncpar     = xml.getpar127("base_function_par", Pbasefuncpar);\n    setwavetable(xml.getparstr("wavetable", "").c_str());\n')
-
-          print("ZYNNM XT engine features patched cleanly")
           PYEOF
 
-      - name: Patch 32-bit Zest Build, Pugl, libuv & Add Custom ZYNNM QML Panels
-        run: |
-          set -e
-          python3 - <<'PYEOF'
-          from pathlib import Path
-
-          zest_root = Path("source/mruby-zest-build")
-          qml_dir = zest_root / "src/mruby-zest/example"
-
-          # 1. Target i686-w64-mingw32 (w32) in build_config.rb
-          cfg_path = zest_root / "build_config.rb"
-          cfg = cfg_path.read_text(encoding="utf-8")
-          if "MRUBY_MINGW_HOST" not in cfg:
-              old_bn = 'build_type = MRuby::CrossBuild if windows\nbuild_name = "w64"             if windows'
-              assert old_bn in cfg, "Could not find build_name = w64 in build_config.rb"
-              cfg = cfg.replace(
-                  old_bn,
-                  'MRUBY_MINGW_HOST = ENV[\'MINGW_HOST\'] || \'i686-w64-mingw32\'\n'
-                  'build_type = MRuby::CrossBuild if windows\n'
-                  'build_name = (MRUBY_MINGW_HOST.start_with?(\'i686\') ? \'w32\' : \'w64\') if windows'
-              )
-              old_ht = "conf.host_target = 'x86_64-w64-mingw32' if windows"
-              assert old_ht in cfg, "Could not find conf.host_target in build_config.rb"
-              cfg = cfg.replace(
-                  old_ht,
-                  "conf.host_target = MRUBY_MINGW_HOST if windows\n"
-                  "  if windows\n"
-                  "    conf.cc.command = \"#{MRUBY_MINGW_HOST}-gcc\"\n"
-                  "    conf.linker.command = \"#{MRUBY_MINGW_HOST}-gcc\"\n"
-                  "    conf.archiver.command = \"#{MRUBY_MINGW_HOST}-ar\"\n"
-                  "    conf.cc.flags << '-m32' << '-march=core2' << '-msse4.1' << '-mstackrealign' << '-D_WIN32_WINNT=0x0601' << '-DWINVER=0x0601'\n"
-                  "  end"
-              )
-              cfg = cfg.replace(
-                  'cc.include_paths << "/usr/share/mingw-w64/include/" if windows',
-                  'cc.include_paths << "/usr/share/mingw-w64/include/" if windows && File.directory?("/usr/share/mingw-w64/include/")'
-              )
-              cfg = cfg.replace(
-                  'cc.include_paths << "/usr/x86_64-w64-mingw32/include/" if windows',
-                  'cc.include_paths << "/usr/#{MRUBY_MINGW_HOST}/include/" if windows && File.directory?("/usr/#{MRUBY_MINGW_HOST}/include/")'
-              )
-              cfg_path.write_text(cfg, encoding="utf-8")
-
-          # 2. Target 32-bit & static winpthread in Makefile
-          mk_path = zest_root / "Makefile"
-          mk = mk_path.read_text(encoding="utf-8")
-          if "MINGW_HOST ?=" not in mk:
-              old_win = """windows: buildpuglwin deps/libuv-win.a
-          \truby ./rebuild-fcache.rb
-          \tcd deps/nanovg/src   && $(CC) -mstackrealign nanovg.c -c
-          \t$(AR) rc deps/libnanovg.a deps/nanovg/src/*.o
-          \tcd src/osc-bridge    && CFLAGS="-mstackrealign -I ../../deps/libuv/include " make lib
-          \tcd mruby             && WINDOWS=1 MRUBY_CONFIG=../build_config.rb rake
-          \t$(CC) -mstackrealign -shared -o libzest.dll -static-libgcc `find mruby/build/w64 -type f | grep -e "\\.o$$" | grep -v bin` \\
-                  ./deps/libnanovg.a \\
-                  src/osc-bridge/libosc-bridge.a \\
-                  ./deps/libuv-win.a \\
-                  -lm -lpthread -lws2_32 -lkernel32 -lpsapi -luserenv -liphlpapi -lglu32 -lgdi32 -lopengl32
-          \t$(CC) -mstackrealign -DWIN32 zest.c deps/pugl/build/libpugl-0.a -o zest.exe -lpthread -I deps/pugl -std=c99 -lws2_32 -lkernel32 -lpsapi -luserenv -liphlpapi -lglu32 -lgdi32 -lopengl32"""
-
-              new_win = """MINGW_HOST ?= i686-w64-mingw32
-          MRUBY_TARGET ?= w32
-          windows: buildpuglwin deps/libuv-win.a
-          \truby ./rebuild-fcache.rb
-          \tcd deps/nanovg/src   && $(CC) $(CFLAGS) -mstackrealign nanovg.c -c
-          \t$(AR) rc deps/libnanovg.a deps/nanovg/src/*.o
-          \tcd src/osc-bridge    && CFLAGS="$(CFLAGS) -mstackrealign -I ../../deps/libuv/include " make lib
-          \tcd mruby             && WINDOWS=1 MINGW_HOST=$(MINGW_HOST) MRUBY_CONFIG=../build_config.rb rake
-          \t$(CC) $(CFLAGS) -mstackrealign -shared -o libzest.dll -static-libgcc -Wl,-Bstatic -lpthread -Wl,-Bdynamic `find mruby/build/$(MRUBY_TARGET) -type f | grep -e "\\.o$$" | grep -v bin` \\
-                  ./deps/libnanovg.a \\
-                  src/osc-bridge/libosc-bridge.a \\
-                  ./deps/libuv-win.a \\
-                  -lm -lws2_32 -lkernel32 -lpsapi -luserenv -liphlpapi -lglu32 -lgdi32 -lopengl32
-          \t$(CC) $(CFLAGS) -mstackrealign -DWIN32 zest.c deps/pugl/build/libpugl-0.a -o zest.exe -static-libgcc -Wl,-Bstatic -lpthread -Wl,-Bdynamic -I deps/pugl -std=c99 -lws2_32 -lkernel32 -lpsapi -luserenv -liphlpapi -lglu32 -lgdi32 -lopengl32"""
-              assert old_win in mk, "Could not find windows target in mruby-zest Makefile"
-              mk = mk.replace(old_win, new_win)
-              mk = mk.replace(
-                  "--host=x86_64-w64-mingw32 --disable-shared --enable-static",
-                  "--host=$(MINGW_HOST) --disable-shared --enable-static"
-              )
-              mk = mk.replace("LD=x86_64-w64-mingw32-gcc", "LD=$(MINGW_HOST)-gcc")
-              mk = mk.replace(
-                  'CFLAGS="-mstackrealign" ./configure',
-                  'CFLAGS="$(CFLAGS) -mstackrealign" ./configure'
-              )
-              mk = mk.replace(
-                  "-DNDEBUG -fshow-column -I../ -DHAVE_GL=1",
-                  "$(CXXFLAGS) -DNDEBUG -fshow-column -I../ -DHAVE_GL=1"
-              )
-              mk_path.write_text(mk, encoding="utf-8")
-
-          # 3. Fix libuv MinGW header collision
-          uv_win_h = zest_root / "deps/libuv/include/uv/win.h"
-          if uv_win_h.exists():
-              uv_txt = uv_win_h.read_text(encoding="utf-8")
-              if "_TCP_INITIAL_RTO_PARAMETERS__AVOID" not in uv_txt and "#include <ws2tcpip.h>" in uv_txt:
-                  uv_txt = uv_txt.replace(
-                      "#include <ws2tcpip.h>",
-                      "#define _TCP_INITIAL_RTO_PARAMETERS _TCP_INITIAL_RTO_PARAMETERS__AVOID\n"
-                      "#define TCP_INITIAL_RTO_PARAMETERS TCP_INITIAL_RTO_PARAMETERS__AVOID\n"
-                      "#define PTCP_INITIAL_RTO_PARAMETERS PTCP_INITIAL_RTO_PARAMETERS__AVOID\n"
-                      "#include <ws2tcpip.h>\n"
-                      "#undef _TCP_INITIAL_RTO_PARAMETERS\n"
-                      "#undef TCP_INITIAL_RTO_PARAMETERS\n"
-                      "#undef PTCP_INITIAL_RTO_PARAMETERS",
-                      1
-                  )
-                  uv_win_h.write_text(uv_txt, encoding="utf-8")
-
-          # 4b. Fix undefined symbol `superhack` in src/mruby-widget-lib/src/api.c
-          api_c = zest_root / "src/mruby-widget-lib/src/api.c"
-          if api_c.exists():
-              api_txt = api_c.read_text(encoding="utf-8")
-              if "extern char superhack[];" in api_txt:
-                  api_txt = api_txt.replace(
-                      "extern char superhack[];",
-                      'char superhack[4096] = "[FATAL ERROR] mruby-zest cannot continue";',
-                      1
-                  )
-                  api_c.write_text(api_txt, encoding="utf-8")
-
-          # 4. Fix pugl_win.cpp window class reuse & child window flags for DAW embedding
-          pugl_path = zest_root / "deps/pugl/pugl/pugl_win.cpp"
-          if pugl_path.exists():
-              pugl_txt = pugl_path.read_text(encoding="utf-8")
-              if "ERROR_CLASS_ALREADY_EXISTS" not in pugl_txt:
-                  pugl_txt = pugl_txt.replace(
-                      "wc.lpszClassName = view->windowClass ? view->windowClass : DEFAULT_CLASSNAME;\n\tif (!RegisterClassEx(&wc)) {\n\t\tfree((void*)impl->wc.lpszClassName);\n\t\tfree(impl);\n\t\tfree(view);\n\t\treturn NULL;\n\t}",
-                      "const char* className = view->windowClass ? view->windowClass : DEFAULT_CLASSNAME;\n\twc.lpszClassName = className;\n\tif (!RegisterClassEx(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {\n\t\tfree(impl);\n\t\tfree(view);\n\t\treturn 1;\n\t}\n\timpl->wc.lpszClassName = strdup(className);"
-                  )
-                  pugl_txt = pugl_txt.replace(
-                      "int winFlags = WS_POPUPWINDOW | WS_CAPTION;",
-                      "DWORD exFlags  = view->parent ? 0 : WS_EX_TOPMOST;\n\tDWORD winFlags = view->parent ? (WS_CHILD | WS_CLIPSIBLINGS | WS_CLIPCHILDREN) : (WS_POPUPWINDOW | WS_CAPTION);"
-                  )
-                  pugl_txt = pugl_txt.replace("WS_EX_TOPMOST,", "exFlags,")
-                  pugl_txt = pugl_txt.replace("FALSE, WS_EX_TOPMOST", "FALSE, exFlags")
-                  pugl_path.write_text(pugl_txt, encoding="utf-8")
-
-          # 5. Add ZynSatana, ZynCompressor, ZynWidener & ZynMultiComp QML panels
-          (qml_dir / "ZynSatana.qml").write_text("""Group {
-              id: satana
-              label: "satana"
-              topSize: 0.2
-              ParModuleRow {
-                  Selector {
-                      layoutOpts: [:long_mode]
-                      extern: satana.extern + "Satana/preset"
-                  }
-                  Knob { extern: satana.extern + "Pvolume" }
-                  Knob { extern: satana.extern + "Ppanning" }
-                  Knob { extern: satana.extern + "Satana/Pcompress" }
-                  Knob { extern: satana.extern + "Satana/Pselect" }
-                  Knob { extern: satana.extern + "Satana/Pefficiency" }
-                  Knob { extern: satana.extern + "Satana/Plevel" }
-              }
-          }
-          """, encoding="utf-8")
-
-          (qml_dir / "ZynCompressor.qml").write_text("""Group {
-              id: comp
-              label: "compressor"
-              topSize: 0.2
-              ParModuleRow {
-                  Selector {
-                      layoutOpts: [:long_mode]
-                      extern: comp.extern + "ZynComp/preset"
-                  }
-                  Knob { extern: comp.extern + "Pvolume" }
-                  Knob { extern: comp.extern + "ZynComp/Pthreshold" }
-                  Knob { extern: comp.extern + "ZynComp/Pratio" }
-                  Knob { extern: comp.extern + "ZynComp/Pattack" }
-                  Knob { extern: comp.extern + "ZynComp/Prelease" }
-                  Knob { extern: comp.extern + "ZynComp/Pmakeup" }
-              }
-          }
-          """, encoding="utf-8")
-
-          (qml_dir / "ZynWidener.qml").write_text("""Group {
-              id: widener
-              label: "widener"
-              topSize: 0.2
-              ParModuleRow {
-                  Selector {
-                      layoutOpts: [:long_mode]
-                      extern: widener.extern + "StereoWide/preset"
-                  }
-                  Knob { extern: widener.extern + "Pvolume" }
-                  Knob { extern: widener.extern + "StereoWide/Pwidth" }
-              }
-          }
-          """, encoding="utf-8")
-
-          (qml_dir / "ZynMultiComp.qml").write_text("""Group {
-              id: multicomp
-              label: "multicomp"
-              topSize: 0.2
-              ParModuleRow {
-                  Selector {
-                      layoutOpts: [:long_mode]
-                      extern: multicomp.extern + "ZynMultiComp/preset"
-                  }
-                  Knob { extern: multicomp.extern + "Pvolume" }
-                  Knob { extern: multicomp.extern + "ZynMultiComp/Pinput" }
-                  Knob { extern: multicomp.extern + "ZynMultiComp/Poutput" }
-                  Knob { extern: multicomp.extern + "ZynMultiComp/Pdepth" }
-                  Knob { extern: multicomp.extern + "ZynMultiComp/Ptime" }
-              }
-          }
-          """, encoding="utf-8")
-
-          # 6. Register the 4 new effects in ZynEffectGroup.qml (9..12)
-          egrp_path = qml_dir / "ZynEffectGroup.qml"
-          if egrp_path.exists():
-              egrp = egrp_path.read_text(encoding="utf-8")
-              if ":satana" not in egrp:
-                  egrp = egrp.replace(
-                      'elsif(type == :reverse)\n            return Qml::ZynReverse.new(db)',
-                      'elsif(type == :satana)\n            return Qml::ZynSatana.new(db)\n'
-                      '        elsif(type == :compressor)\n            return Qml::ZynCompressor.new(db)\n'
-                      '        elsif(type == :widener)\n            return Qml::ZynWidener.new(db)\n'
-                      '        elsif(type == :multicomp)\n            return Qml::ZynMultiComp.new(db)'
-                  )
-                  egrp = egrp.replace(
-                      '9=>:sympathetic,\n                  10=>:reverse}',
-                      '9=>:satana,\n                  10=>:compressor,\n                  11=>:widener,\n                  12=>:multicomp}'
-                  )
-                  egrp = egrp.replace(
-                      ':reverse => 1}',
-                      ':reverse => 1, :satana => 1, :compressor => 1, :widener => 1, :multicomp => 1}'
-                  )
-                  egrp_path.write_text(egrp, encoding="utf-8")
-          PYEOF
-
-      - name: Build 32-bit Zest UI (libzest.dll & zest.exe)
-        run: |
-          set -e
-          cd source/mruby-zest-build
-          ruby rebuild-fcache.rb
-          if [ -f deps/mruby-file-stat/src/configure ]; then
-            (cd deps/mruby-file-stat/src && ../configure --host=${HOST})
-          fi
-          MINGW_HOST=${HOST} MRUBY_TARGET=w32 BUILD_MODE=${BUILD_MODE} \
-          CFLAGS="${CORE2_FLAGS} -I/usr/${HOST}/include" \
-          CXXFLAGS="${CORE2_FLAGS} -I/usr/${HOST}/include" \
-          make windows
-
-      - name: Build 32-bit ZYNNM XT Engine & VST Plugin (Zest UI)
+      - name: Build Headless ZynAddSubFX Core Static Library
         env:
           PKG_CONFIG_LIBDIR: ${{ env.PREFIX_PATH }}/lib/pkgconfig
           PKG_CONFIG_PATH: ${{ env.PREFIX_PATH }}/lib/pkgconfig
         run: |
           set -e
-          cmake -S source/zynaddsubfx -B work/build-zyn-win32 -G Ninja \
+          cmake -S source/zynaddsubfx -B work/build-zyn-core -G Ninja \
             -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
             -DCMAKE_SYSTEM_NAME=Windows \
             -DCMAKE_SYSTEM_PROCESSOR=i686 \
@@ -2375,37 +1484,887 @@ jobs:
             -DCMAKE_FIND_ROOT_PATH_MODE_PROGRAM=NEVER \
             -DCMAKE_FIND_ROOT_PATH_MODE_LIBRARY=ONLY \
             -DCMAKE_FIND_ROOT_PATH_MODE_INCLUDE=ONLY \
-            -DPREFIX_PATH="${PREFIX_PATH}" \
             -DCMAKE_PREFIX_PATH="${PREFIX_PATH}" \
-            -DCMAKE_INSTALL_PREFIX="${PREFIX_PATH}" \
             -DCMAKE_C_FLAGS="${CORE2_FLAGS}" \
             -DCMAKE_CXX_FLAGS="-include cstdint ${CORE2_FLAGS}" \
-            -DCMAKE_SHARED_LINKER_FLAGS="${STATIC_LDFLAGS}" \
-            -DCMAKE_EXE_LINKER_FLAGS="${STATIC_LDFLAGS}" \
-            -DGuiModule=zest \
-            -DPuglDir="${{ github.workspace }}/source/mruby-zest-build/deps/pugl" \
-            -DDefaultOutput=pa \
-            -DDefaultInput=pa \
-            -DPaEnable=ON \
+            -DGuiModule=off \
+            -DPaEnable=OFF \
             -DOssEnable=OFF \
             -DAlsaEnable=OFF \
             -DJackEnable=OFF \
             -DDemoMode=OFF \
             -DCMAKE_BUILD_TYPE=Release
-          cmake --build work/build-zyn-win32 -j$(nproc)
+          cmake --build work/build-zyn-core -j$(nproc) --target zynaddsubfx_core rtosc rtosc-cpp
+
+      - name: Generate ZYNNM XT JUCE 6 Project
+        run: |
+          set -e
+          mkdir -p source/zynnm-juce/Source
+
+          cat > source/zynnm-juce/CMakeLists.txt <<'CMAKE_EOF'
+          cmake_minimum_required(VERSION 3.15)
+          project(ZYNNM_XT_JUCE VERSION 1.0.0)
+
+          set(CMAKE_CXX_STANDARD 17)
+          set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+          set(JUCE_BUILD_EXTRAS OFF CACHE BOOL "" FORCE)
+          set(JUCE_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+          add_subdirectory("${JUCE_DIR}" juce_build)
+
+          juce_add_plugin(ZYNNM_XT
+              COMPANY_NAME "ZYNNM"
+              IS_SYNTH TRUE
+              NEEDS_MIDI_INPUT TRUE
+              NEEDS_MIDI_OUTPUT FALSE
+              IS_MIDI_EFFECT FALSE
+              EDITOR_WANTS_KEYBOARD_FOCUS TRUE
+              COPY_PLUGIN_AFTER_BUILD FALSE
+              PLUGIN_MANUFACTURER_CODE Zynm
+              PLUGIN_CODE Znxt
+              FORMATS Standalone VST3
+              PRODUCT_NAME "ZYNNM XT"
+          )
+
+          target_sources(ZYNNM_XT PRIVATE
+              Source/ZynJuceProcessor.cpp
+              Source/ZynJuceEditor.cpp
+              "${ZYN_SRC_DIR}/src/globals.cpp"
+          )
+
+          target_include_directories(ZYNNM_XT PRIVATE
+              "${ZYN_SRC_DIR}/src"
+              "${ZYN_SRC_DIR}/rtosc/include"
+              "${ZYN_BIN_DIR}/src"
+              "${PREFIX_PATH}/include"
+          )
+
+          target_compile_definitions(ZYNNM_XT PRIVATE
+              JUCE_VST3_CAN_REPLACE_VST2=0
+              JUCE_WEB_BROWSER=0
+              JUCE_USE_CURL=0
+              JUCE_DISPLAY_SPLASH_SCREEN=0
+              JUCE_MODAL_LOOPS_PERMITTED=1
+              _WIN32_WINNT=0x0601
+              WINVER=0x0601
+          )
+
+          target_compile_options(ZYNNM_XT PRIVATE
+              -Wno-deprecated-declarations
+          )
+
+          target_link_libraries(ZYNNM_XT PRIVATE
+              "${ZYN_BIN_DIR}/src/libzynaddsubfx_core.a"
+              "${ZYN_BIN_DIR}/rtosc/src/librtosc.a"
+              "${ZYN_BIN_DIR}/rtosc/src/cpp/librtosc-cpp.a"
+              "${PREFIX_PATH}/lib/libfftw3.a"
+              "${PREFIX_PATH}/lib/libmxml.a"
+              "${PREFIX_PATH}/lib/liblo.a"
+              "${PREFIX_PATH}/lib/libzlibstatic.a"
+              juce::juce_audio_utils
+              juce::juce_gui_basics
+              ws2_32
+              iphlpapi
+              winmm
+          )
+          CMAKE_EOF
+
+          cat > source/zynnm-juce/Source/ZynJuceProcessor.h <<'H_EOF'
+          #pragma once
+          #include <juce_audio_processors/juce_audio_processors.h>
+          #include <juce_audio_utils/juce_audio_utils.h>
+          #include "Misc/Master.h"
+          #include "Misc/MiddleWare.h"
+          #include "Misc/Config.h"
+          #include "Misc/Part.h"
+          #include "Synth/OscilGen.h"
+          #include "Effects/EffectMgr.h"
+          #include "Params/ADnoteParameters.h"
+          #include "Params/PresetsStore.h"
+          #include "zyn_paths.h"
+
+          class ZynJuceProcessor : public juce::AudioProcessor,
+                                   private juce::Thread
+          {
+          public:
+              ZynJuceProcessor();
+              ~ZynJuceProcessor() override;
+
+              void prepareToPlay(double sampleRate, int samplesPerBlock) override;
+              void releaseResources() override {}
+              bool isBusesLayoutSupported(const BusesLayout& layouts) const override;
+              void processBlock(juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
+
+              juce::AudioProcessorEditor* createEditor() override;
+              bool hasEditor() const override { return true; }
+
+              const juce::String getName() const override { return "ZYNNM XT"; }
+              bool acceptsMidi() const override { return true; }
+              bool producesMidi() const override { return false; }
+              bool isMidiEffect() const override { return false; }
+              double getTailLengthSeconds() const override { return 0.5; }
+
+              int getNumPrograms() override { return 1; }
+              int getCurrentProgram() override { return 0; }
+              void setCurrentProgram(int) override {}
+              const juce::String getProgramName(int) override { return "Default"; }
+              void changeProgramName(int, const juce::String&) override {}
+
+              void getStateInformation(juce::MemoryBlock& destData) override;
+              void setStateInformation(const void* data, int sizeInBytes) override;
+
+              // Engine helpers for UI
+              void sendOscInt(const juce::String& path, int value);
+              void sendOscStr(const juce::String& path, const juce::String& value);
+              void panicAllNotes();
+              void getOscWaveform(std::vector<float>& outSamples);
+
+              juce::StringArray scanWavetables() const;
+              juce::StringArray scanWaveforms() const;
+              void saveHarmonicZwav(const juce::String& name);
+              void loadHarmonicZwav(const juce::String& name);
+
+              zyn::Master* getMaster() const { return master; }
+              juce::MidiKeyboardState keyboardState;
+
+          private:
+              void run() override;
+              void initEngine(double sr);
+
+              SYNTH_T synth;
+              zyn::Config config;
+              std::unique_ptr<zyn::MiddleWare> middleware;
+              zyn::Master* master = nullptr;
+              juce::CriticalSection audioLock;
+
+              JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(ZynJuceProcessor)
+          };
+          H_EOF
+
+          cat > source/zynnm-juce/Source/ZynJuceProcessor.cpp <<'CPP_EOF'
+          #include "ZynJuceProcessor.h"
+          #include "ZynJuceEditor.h"
+          #include "Misc/Util.h"
+          #include "Misc/XMLwrapper.h"
+          #include <cstring>
+
+          namespace zyn {
+          class WavFile;
+          namespace Nio {
+              void masterSwap(zyn::Master*) {}
+              bool setSource(std::string) { return true; }
+              bool setSink(std::string) { return true; }
+              std::set<std::string> getSources(void) { return std::set<std::string>(); }
+              std::set<std::string> getSinks(void) { return std::set<std::string>(); }
+              std::string getSource(void) { return ""; }
+              std::string getSink(void) { return ""; }
+              void waveNew(WavFile*) {}
+              void waveStart() {}
+              void waveStop() {}
+          }
+          }
+
+          ZynJuceProcessor::ZynJuceProcessor()
+              : AudioProcessor(BusesProperties().withOutput("Output", juce::AudioChannelSet::stereo(), true)),
+                juce::Thread("ZynMiddleWare")
+          {
+              auto exeDir = juce::File::getSpecialLocation(juce::File::currentExecutableFile).getParentDirectory();
+              zynnm_set_home_from_path(exeDir.getChildFile("ZYNNM-XT.exe").getFullPathName().toRawUTF8());
+              initEngine(44100.0);
+              startThread();
+          }
+
+          ZynJuceProcessor::~ZynJuceProcessor()
+          {
+              stopThread(1000);
+              const juce::ScopedLock sl(audioLock);
+              master = nullptr;
+              middleware.reset();
+          }
+
+          void ZynJuceProcessor::initEngine(double sr)
+          {
+              const juce::ScopedLock sl(audioLock);
+              synth.buffersize = 32;
+              synth.samplerate = (unsigned int)(sr > 8000.0 ? sr : 44100.0);
+              synth.alias();
+
+              middleware.reset(new zyn::MiddleWare(std::move(synth), &config));
+              master = middleware->spawnMaster();
+          }
+
+          void ZynJuceProcessor::run()
+          {
+              while (!threadShouldExit()) {
+                  if (middleware)
+                      middleware->tick();
+                  juce::Thread::sleep(1);
+              }
+          }
+
+          void ZynJuceProcessor::prepareToPlay(double sampleRate, int)
+          {
+              if (std::abs(sampleRate - (double)synth.samplerate) > 1.0) {
+                  stopThread(1000);
+                  initEngine(sampleRate);
+                  startThread();
+              }
+          }
+
+          bool ZynJuceProcessor::isBusesLayoutSupported(const BusesLayout& layouts) const
+          {
+              return layouts.getMainOutputChannelSet() == juce::AudioChannelSet::stereo();
+          }
+
+          void ZynJuceProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midiMessages)
+          {
+              juce::ScopedNoDenormals noDenormals;
+              const int numSamples = buffer.getNumSamples();
+              if (buffer.getNumChannels() < 2 || numSamples <= 0)
+                  return;
+
+              float* outL = buffer.getWritePointer(0);
+              float* outR = buffer.getWritePointer(1);
+
+              const juce::ScopedTryLock sl(audioLock);
+              if (!sl.isLocked() || !master) {
+                  buffer.clear();
+                  return;
+              }
+
+              keyboardState.processNextMidiBuffer(midiMessages, 0, numSamples, true);
+
+              int frameOffset = 0;
+              for (const auto metadata : midiMessages) {
+                  const auto msg = metadata.getMessage();
+                  const int pos = juce::jlimit(0, numSamples, metadata.samplePosition);
+                  if (pos > frameOffset) {
+                      master->GetAudioOutSamples(pos - frameOffset, synth.samplerate,
+                                                 outL + frameOffset, outR + frameOffset);
+                      frameOffset = pos;
+                  }
+                  const int ch = juce::jlimit(0, 15, msg.getChannel() - 1);
+                  if (msg.isNoteOn())
+                      master->noteOn(ch, msg.getNoteNumber(), (int)msg.getVelocity());
+                  else if (msg.isNoteOff())
+                      master->noteOff(ch, msg.getNoteNumber());
+                  else if (msg.isController())
+                      master->setController(ch, msg.getControllerNumber(), msg.getControllerValue());
+                  else if (msg.isPitchWheel())
+                      master->setController(ch, zyn::C_pitchwheel, msg.getPitchWheelValue() - 8192);
+              }
+              if (frameOffset < numSamples)
+                  master->GetAudioOutSamples(numSamples - frameOffset, synth.samplerate,
+                                             outL + frameOffset, outR + frameOffset);
+          }
+
+          void ZynJuceProcessor::sendOscInt(const juce::String& path, int value)
+          {
+              if (middleware)
+                  middleware->transmitMsg(path.toRawUTF8(), "i", value);
+          }
+
+          void ZynJuceProcessor::sendOscStr(const juce::String& path, const juce::String& value)
+          {
+              if (middleware)
+                  middleware->transmitMsg(path.toRawUTF8(), "s", value.toRawUTF8());
+          }
+
+          void ZynJuceProcessor::panicAllNotes()
+          {
+              if (middleware)
+                  middleware->transmitMsg("/panic", "");
+          }
+
+          void ZynJuceProcessor::getOscWaveform(std::vector<float>& outSamples)
+          {
+              outSamples.assign(256, 0.0f);
+              const juce::ScopedLock sl(audioLock);
+              if (!master || !master->part[0]) return;
+              auto* ad = master->part[0]->kit[0].adpars;
+              if (!ad || !ad->VoicePar[0].OscilSmp) return;
+              auto* osc = ad->VoicePar[0].OscilSmp;
+              std::vector<float> tmp((size_t)synth.oscilsize, 0.0f);
+              osc->get(tmp.data(), 0.0f);
+              for (int i = 0; i < 256; ++i) {
+                  int idx = (i * synth.oscilsize) / 256;
+                  outSamples[(size_t)i] = tmp[(size_t)idx];
+              }
+          }
+
+          juce::StringArray ZynJuceProcessor::scanWavetables() const
+          {
+              juce::StringArray list;
+              juce::File root(zynnm_wavetable_dir());
+              if (!root.isDirectory()) return list;
+              for (const auto& f : root.findChildFiles(juce::File::findFiles, true, "*.wav")) {
+                  auto rel = f.getRelativePathFrom(root).replaceCharacter('\\', '/');
+                  if (rel.endsWithIgnoreCase(".wav"))
+                      list.add(rel.dropLastCharacters(4));
+              }
+              list.sort(true);
+              return list;
+          }
+
+          juce::StringArray ZynJuceProcessor::scanWaveforms() const
+          {
+              juce::StringArray list;
+              juce::File root(zynnm_waveform_dir());
+              if (!root.isDirectory()) return list;
+              for (const auto& f : root.findChildFiles(juce::File::findFiles, false, "*.zwav")) {
+                  list.add(f.getFileNameWithoutExtension());
+              }
+              list.sort(true);
+              return list;
+          }
+
+          void ZynJuceProcessor::saveHarmonicZwav(const juce::String& name)
+          {
+              if (name.trim().isEmpty()) return;
+              const juce::ScopedLock sl(audioLock);
+              if (!master || !master->part[0]) return;
+              auto* ad = master->part[0]->kit[0].adpars;
+              if (!ad || !ad->VoicePar[0].OscilSmp) return;
+              zyn::XMLwrapper xml;
+              xml.beginbranch("OSCILLATOR");
+              ad->VoicePar[0].OscilSmp->add2XML(xml);
+              xml.endbranch();
+              juce::File out(zynnm_waveform_dir());
+              out = out.getChildFile(name.trim() + ".zwav");
+              xml.saveXMLfile(out.getFullPathName().toStdString(), 0);
+          }
+
+          void ZynJuceProcessor::loadHarmonicZwav(const juce::String& name)
+          {
+              if (name.trim().isEmpty()) return;
+              const juce::ScopedLock sl(audioLock);
+              if (!master || !master->part[0]) return;
+              auto* ad = master->part[0]->kit[0].adpars;
+              if (!ad || !ad->VoicePar[0].OscilSmp) return;
+              juce::File f(zynnm_waveform_dir());
+              f = f.getChildFile(name.trim() + ".zwav");
+              if (!f.existsAsFile()) return;
+              zyn::XMLwrapper xml;
+              if (xml.loadXMLfile(f.getFullPathName().toStdString()) >= 0 && xml.enterbranch("OSCILLATOR")) {
+                  ad->VoicePar[0].OscilSmp->getfromXML(xml);
+                  ad->VoicePar[0].OscilSmp->prepare();
+                  xml.exitbranch();
+              }
+          }
+
+          void ZynJuceProcessor::getStateInformation(juce::MemoryBlock& destData)
+          {
+              const juce::ScopedLock sl(audioLock);
+              if (!master) return;
+              char* data = nullptr;
+              int sz = master->getalldata(&data);
+              if (data && sz > 0) {
+                  destData.replaceAll(data, (size_t)sz);
+                  std::free(data);
+              }
+          }
+
+          void ZynJuceProcessor::setStateInformation(const void* data, int sizeInBytes)
+          {
+              if (!data || sizeInBytes <= 0) return;
+              const juce::ScopedLock sl(audioLock);
+              if (!master) return;
+              std::string xmlStr((const char*)data, (size_t)sizeInBytes);
+              master->putalldata(xmlStr.c_str());
+          }
+
+          juce::AudioProcessorEditor* ZynJuceProcessor::createEditor()
+          {
+              return new ZynJuceEditor(*this);
+          }
+
+          juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter()
+          {
+              return new ZynJuceProcessor();
+          }
+          CPP_EOF
+
+          cat > source/zynnm-juce/Source/ZynJuceEditor.h <<'H_EOF'
+          #pragma once
+          #include "ZynJuceProcessor.h"
+
+          class ZynLookAndFeel : public juce::LookAndFeel_V4
+          {
+          public:
+              ZynLookAndFeel()
+              {
+                  setColour(juce::ResizableWindow::backgroundColourId, juce::Colour(0xff101720));
+                  setColour(juce::ComboBox::backgroundColourId, juce::Colour(0xff16202c));
+                  setColour(juce::ComboBox::outlineColourId, juce::Colour(0xff27394d));
+                  setColour(juce::TextButton::buttonColourId, juce::Colour(0xff182432));
+                  setColour(juce::TextButton::buttonOnColourId, juce::Colour(0xff009966));
+                  setColour(juce::TextEditor::backgroundColourId, juce::Colour(0xff0d131a));
+                  setColour(juce::TextEditor::outlineColourId, juce::Colour(0xff27394d));
+                  setColour(juce::Slider::thumbColourId, juce::Colour(0xff00d492));
+                  setColour(juce::Slider::rotarySliderFillColourId, juce::Colour(0xff00d492));
+                  setColour(juce::Slider::rotarySliderOutlineColourId, juce::Colour(0xff263547));
+              }
+
+              void drawRotarySlider(juce::Graphics& g, int x, int y, int width, int height,
+                                    float sliderPos, float rotaryStartAngle, float rotaryEndAngle,
+                                    juce::Slider&) override
+              {
+                  auto radius = (float)juce::jmin(width / 2, height / 2) - 4.0f;
+                  auto cx = (float)x + (float)width * 0.5f;
+                  auto cy = (float)y + (float)height * 0.5f;
+                  auto angle = rotaryStartAngle + sliderPos * (rotaryEndAngle - rotaryStartAngle);
+
+                  g.setColour(juce::Colour(0xff1a2533));
+                  g.fillEllipse(cx - radius, cy - radius, radius * 2.0f, radius * 2.0f);
+
+                  juce::Path bgArc;
+                  bgArc.addCentredArc(cx, cy, radius, radius, 0.0f, rotaryStartAngle, rotaryEndAngle, true);
+                  g.setColour(juce::Colour(0xff263547));
+                  g.strokePath(bgArc, juce::PathStrokeType(3.0f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+
+                  juce::Path valArc;
+                  valArc.addCentredArc(cx, cy, radius, radius, 0.0f, rotaryStartAngle, angle, true);
+                  g.setColour(juce::Colour(0xff00d492));
+                  g.strokePath(valArc, juce::PathStrokeType(3.0f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+
+                  juce::Path ptr;
+                  ptr.addRectangle(-1.5f, -radius + 2.0f, 3.0f, radius * 0.45f);
+                  ptr.applyTransform(juce::AffineTransform::rotation(angle).translated(cx, cy));
+                  g.setColour(juce::Colours::white);
+                  g.fillPath(ptr);
+              }
+          };
+
+          class ZynJuceEditor : public juce::AudioProcessorEditor,
+                                private juce::Timer
+          {
+          public:
+              explicit ZynJuceEditor(ZynJuceProcessor&);
+              ~ZynJuceEditor() override;
+
+              void paint(juce::Graphics&) override;
+              void resized() override;
+
+          private:
+              void timerCallback() override;
+              void setTab(int idx);
+              void setupKnob(juce::Slider& s, juce::Label& l, const juce::String& name, int defVal);
+              void updateFxLabels();
+
+              ZynJuceProcessor& proc;
+              ZynLookAndFeel lnf;
+              int activeTab = 0;
+
+              // Header
+              juce::TextButton tabOscBtn { "OSCILLATOR / WT" }, tabSynthBtn { "SYNTH" }, tabFxBtn { "EFFECTS" };
+              juce::TextButton panicBtn { "PANIC" };
+              juce::Slider masterVol;
+              juce::Label masterVolLbl;
+
+              // Tab 0: Oscillator & Wavetables & .zwav
+              std::vector<float> scopeSamples;
+              juce::Rectangle<int> scopeRect;
+              juce::ComboBox baseWaveBox, wtBox, zwavBox;
+              juce::TextButton refreshWtBtn { "Refresh" }, saveZwavBtn { "Save .zwav" }, loadZwavBtn { "Load .zwav" };
+              juce::TextEditor zwavNameEdit;
+              juce::Slider shapePosKnob;
+              juce::Label shapePosLbl, baseWaveLbl, wtLbl, zwavLbl;
+              juce::OwnedArray<juce::Slider> harmSliders;
+
+              // Tab 1: Synth
+              juce::ToggleButton adEnableBtn { "ADsynth" }, subEnableBtn { "SUBsynth" }, padEnableBtn { "PADsynth" };
+              juce::Slider partVolKnob, cutoffKnob, resKnob, atkKnob, decKnob, susKnob, relKnob;
+              juce::Label partVolLbl, cutoffLbl, resLbl, atkLbl, decLbl, susLbl, relLbl;
+
+              // Tab 2: Effects (including #9 Satana, #10 ZynComp, #11 StereoWide, #12 ZynMultiComp)
+              juce::ComboBox fxSlotBox, fxTypeBox, fxPresetBox;
+              juce::Label fxSlotLbl, fxTypeLbl, fxPresetLbl;
+              std::array<juce::Slider, 6> fxKnobs;
+              std::array<juce::Label, 6> fxKnobLbls;
+
+              juce::MidiKeyboardComponent keyboard;
+
+              JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(ZynJuceEditor)
+          };
+          H_EOF
+
+          cat > source/zynnm-juce/Source/ZynJuceEditor.cpp <<'CPP_EOF'
+          #include "ZynJuceEditor.h"
+
+          static const char* kBaseWaves[] = {
+              "Sine", "Triangle", "Pulse", "Saw", "Power", "Gauss", "Diode", "AbsSine",
+              "PulseSine", "StretchSine", "Chirp", "AbsStretchSine", "Chebyshev", "Sqr", "Spike", "Circle",
+              "Organ", "SoftSqr", "Formant", "HardSync", "Bell", "Steps", "Fold", "SineSaw",
+              "Table (WT)", "Abstract pulse"
+          };
+
+          static const char* kEffectNames[] = {
+              "Disabled", "Reverb", "Echo", "Chorus", "Phaser", "Alienwah", "Distortion", "EQ", "DynFilter",
+              "Satana (9)", "ZynComp (10)", "StereoWide (11)", "ZynMultiComp (12)"
+          };
+
+          ZynJuceEditor::ZynJuceEditor(ZynJuceProcessor& p)
+              : AudioProcessorEditor(&p), proc(p),
+                keyboard(p.keyboardState, juce::MidiKeyboardComponent::horizontalKeyboard)
+          {
+              setLookAndFeel(&lnf);
+              setSize(900, 560);
+
+              // Header
+              for (auto* b : { &tabOscBtn, &tabSynthBtn, &tabFxBtn }) {
+                  b->setClickingTogglesState(false);
+                  addAndMakeVisible(b);
+              }
+              tabOscBtn.onClick   = [this] { setTab(0); };
+              tabSynthBtn.onClick = [this] { setTab(1); };
+              tabFxBtn.onClick    = [this] { setTab(2); };
+
+              addAndMakeVisible(panicBtn);
+              panicBtn.onClick = [this] { proc.panicAllNotes(); };
+
+              setupKnob(masterVol, masterVolLbl, "Master", 100);
+              masterVol.onValueChange = [this] { proc.sendOscInt("/Pvolume", (int)masterVol.getValue()); };
+
+              // Tab 0: Oscillator / Wavetables / .zwav
+              addAndMakeVisible(baseWaveLbl);
+              baseWaveLbl.setText("Base Wave", juce::dontSendNotification);
+              addAndMakeVisible(baseWaveBox);
+              for (int i = 0; i < 26; ++i)
+                  baseWaveBox.addItem(kBaseWaves[i], i + 1);
+              baseWaveBox.setSelectedId(1, juce::dontSendNotification);
+              baseWaveBox.onChange = [this] {
+                  proc.sendOscInt("/part0/kit0/adpars/VoicePar0/OscilSmp/Pcurrentbasefunc", baseWaveBox.getSelectedId() - 1);
+              };
+
+              setupKnob(shapePosKnob, shapePosLbl, "Shape / WT Pos", 64);
+              shapePosKnob.onValueChange = [this] {
+                  proc.sendOscInt("/part0/kit0/adpars/VoicePar0/OscilSmp/Pbasefuncpar", (int)shapePosKnob.getValue());
+              };
+
+              addAndMakeVisible(wtLbl);
+              wtLbl.setText("Serum Wavetables (.wav)", juce::dontSendNotification);
+              addAndMakeVisible(wtBox);
+              wtBox.onChange = [this] {
+                  if (wtBox.getSelectedId() > 0) {
+                      proc.sendOscStr("/part0/kit0/adpars/VoicePar0/OscilSmp/wavetable", wtBox.getText());
+                      baseWaveBox.setSelectedId(25, juce::dontSendNotification);
+                  }
+              };
+              addAndMakeVisible(refreshWtBtn);
+              refreshWtBtn.onClick = [this] {
+                  wtBox.clear();
+                  int id = 1;
+                  for (auto& w : proc.scanWavetables()) wtBox.addItem(w, id++);
+                  zwavBox.clear();
+                  id = 1;
+                  for (auto& z : proc.scanWaveforms()) zwavBox.addItem(z, id++);
+              };
+
+              addAndMakeVisible(zwavLbl);
+              zwavLbl.setText("Harmonics (.zwav)", juce::dontSendNotification);
+              addAndMakeVisible(zwavNameEdit);
+              zwavNameEdit.setTextToShowWhenEmpty("harmonic_name", juce::Colours::grey);
+              addAndMakeVisible(saveZwavBtn);
+              saveZwavBtn.onClick = [this] {
+                  proc.saveHarmonicZwav(zwavNameEdit.getText());
+                  refreshWtBtn.triggerClick();
+              };
+              addAndMakeVisible(zwavBox);
+              addAndMakeVisible(loadZwavBtn);
+              loadZwavBtn.onClick = [this] {
+                  if (zwavBox.getSelectedId() > 0)
+                      proc.loadHarmonicZwav(zwavBox.getText());
+              };
+
+              for (int h = 0; h < 16; ++h) {
+                  auto* s = harmSliders.add(new juce::Slider(juce::Slider::LinearVertical, juce::Slider::NoTextBox));
+                  s->setRange(0, 127, 1);
+                  s->setValue(h == 0 ? 127 : 0, juce::dontSendNotification);
+                  s->onValueChange = [this, h, s] {
+                      proc.sendOscInt("/part0/kit0/adpars/VoicePar0/OscilSmp/Phmag" + juce::String(h), (int)s->getValue());
+                  };
+                  addAndMakeVisible(s);
+              }
+              refreshWtBtn.triggerClick();
+
+              // Tab 1: Synth
+              addAndMakeVisible(adEnableBtn);
+              adEnableBtn.setToggleState(true, juce::dontSendNotification);
+              adEnableBtn.onClick = [this] { proc.sendOscInt("/part0/kit0/Padenabled", adEnableBtn.getToggleState() ? 1 : 0); };
+              addAndMakeVisible(subEnableBtn);
+              subEnableBtn.onClick = [this] { proc.sendOscInt("/part0/kit0/Psubenabled", subEnableBtn.getToggleState() ? 1 : 0); };
+              addAndMakeVisible(padEnableBtn);
+              padEnableBtn.onClick = [this] { proc.sendOscInt("/part0/kit0/Ppadenabled", padEnableBtn.getToggleState() ? 1 : 0); };
+
+              setupKnob(partVolKnob, partVolLbl, "Part Vol", 96);
+              partVolKnob.onValueChange = [this] { proc.sendOscInt("/part0/Pvolume", (int)partVolKnob.getValue()); };
+              setupKnob(cutoffKnob, cutoffLbl, "Filter Cutoff", 80);
+              cutoffKnob.onValueChange = [this] { proc.sendOscInt("/part0/kit0/adpars/GlobalPar/GlobalFilter/Pfreq", (int)cutoffKnob.getValue()); };
+              setupKnob(resKnob, resLbl, "Resonance", 32);
+              resKnob.onValueChange = [this] { proc.sendOscInt("/part0/kit0/adpars/GlobalPar/GlobalFilter/Pq", (int)resKnob.getValue()); };
+              setupKnob(atkKnob, atkLbl, "Attack", 0);
+              atkKnob.onValueChange = [this] { proc.sendOscInt("/part0/kit0/adpars/GlobalPar/AmpEnvelope/Pattack", (int)atkKnob.getValue()); };
+              setupKnob(decKnob, decLbl, "Decay", 40);
+              decKnob.onValueChange = [this] { proc.sendOscInt("/part0/kit0/adpars/GlobalPar/AmpEnvelope/Pdecay", (int)decKnob.getValue()); };
+              setupKnob(susKnob, susLbl, "Sustain", 127);
+              susKnob.onValueChange = [this] { proc.sendOscInt("/part0/kit0/adpars/GlobalPar/AmpEnvelope/Psustain", (int)susKnob.getValue()); };
+              setupKnob(relKnob, relLbl, "Release", 40);
+              relKnob.onValueChange = [this] { proc.sendOscInt("/part0/kit0/adpars/GlobalPar/AmpEnvelope/Prelease", (int)relKnob.getValue()); };
+
+              // Tab 2: Effects
+              addAndMakeVisible(fxSlotLbl);
+              fxSlotLbl.setText("System FX Slot", juce::dontSendNotification);
+              addAndMakeVisible(fxSlotBox);
+              for (int i = 0; i < 4; ++i) fxSlotBox.addItem("System FX " + juce::String(i + 1), i + 1);
+              fxSlotBox.setSelectedId(1, juce::dontSendNotification);
+
+              addAndMakeVisible(fxTypeLbl);
+              fxTypeLbl.setText("Effect Type", juce::dontSendNotification);
+              addAndMakeVisible(fxTypeBox);
+              for (int i = 0; i < 13; ++i) fxTypeBox.addItem(kEffectNames[i], i + 1);
+              fxTypeBox.setSelectedId(1, juce::dontSendNotification);
+              fxTypeBox.onChange = [this] {
+                  int slot = fxSlotBox.getSelectedId() - 1;
+                  int eff  = fxTypeBox.getSelectedId() - 1;
+                  proc.sendOscInt("/sysefx" + juce::String(slot) + "/efftype", eff);
+                  updateFxLabels();
+              };
+
+              addAndMakeVisible(fxPresetLbl);
+              fxPresetLbl.setText("Preset", juce::dontSendNotification);
+              addAndMakeVisible(fxPresetBox);
+              for (int i = 0; i < 4; ++i) fxPresetBox.addItem("Preset " + juce::String(i + 1), i + 1);
+              fxPresetBox.setSelectedId(1, juce::dontSendNotification);
+              fxPresetBox.onChange = [this] {
+                  int slot = fxSlotBox.getSelectedId() - 1;
+                  int eff  = fxTypeBox.getSelectedId() - 1;
+                  const char* sub[] = { "", "Reverb", "Echo", "Chorus", "Phaser", "Alienwah", "Distortion", "EQ", "DynFilter",
+                                        "Satana", "ZynComp", "StereoWide", "ZynMultiComp" };
+                  if (eff > 0 && eff < 13)
+                      proc.sendOscInt("/sysefx" + juce::String(slot) + "/" + sub[eff] + "/preset", fxPresetBox.getSelectedId() - 1);
+              };
+
+              for (int k = 0; k < 6; ++k) {
+                  setupKnob(fxKnobs[(size_t)k], fxKnobLbls[(size_t)k], "Param " + juce::String(k + 1), 64);
+                  fxKnobs[(size_t)k].onValueChange = [this, k] {
+                      int slot = fxSlotBox.getSelectedId() - 1;
+                      int eff  = fxTypeBox.getSelectedId() - 1;
+                      int val  = (int)fxKnobs[(size_t)k].getValue();
+                      const juce::String base = "/sysefx" + juce::String(slot) + "/";
+                      if (k == 0) { proc.sendOscInt(base + "Pvolume", val); return; }
+                      if (eff == 9) {
+                          const char* p9[] = { "Pvolume", "Ppanning", "Satana/Pcompress", "Satana/Pselect", "Satana/Pefficiency", "Satana/Plevel" };
+                          proc.sendOscInt(base + p9[k], val);
+                      } else if (eff == 10) {
+                          const char* p10[] = { "Pvolume", "ZynComp/Pthreshold", "ZynComp/Pratio", "ZynComp/Pattack", "ZynComp/Prelease", "ZynComp/Pmakeup" };
+                          proc.sendOscInt(base + p10[k], val);
+                      } else if (eff == 11 && k == 1) {
+                          proc.sendOscInt(base + "StereoWide/Pwidth", val);
+                      } else if (eff == 12 && k < 5) {
+                          const char* p12[] = { "Pvolume", "ZynMultiComp/Pinput", "ZynMultiComp/Poutput", "ZynMultiComp/Pdepth", "ZynMultiComp/Ptime" };
+                          proc.sendOscInt(base + p12[k], val);
+                      }
+                  };
+              }
+
+              addAndMakeVisible(keyboard);
+              setTab(0);
+              startTimerHz(15); // Lightweight 15 Hz scope refresh
+          }
+
+          ZynJuceEditor::~ZynJuceEditor()
+          {
+              stopTimer();
+              setLookAndFeel(nullptr);
+          }
+
+          void ZynJuceEditor::setupKnob(juce::Slider& s, juce::Label& l, const juce::String& name, int defVal)
+          {
+              s.setSliderStyle(juce::Slider::RotaryHorizontalVerticalDrag);
+              s.setTextBoxStyle(juce::Slider::TextBoxBelow, false, 48, 16);
+              s.setRange(0, 127, 1);
+              s.setValue(defVal, juce::dontSendNotification);
+              addAndMakeVisible(s);
+              l.setText(name, juce::dontSendNotification);
+              l.setJustificationType(juce::Justification::centred);
+              l.setFont(juce::Font(12.0f));
+              addAndMakeVisible(l);
+          }
+
+          void ZynJuceEditor::updateFxLabels()
+          {
+              int eff = fxTypeBox.getSelectedId() - 1;
+              const char* names[6] = { "Volume", "Param 2", "Param 3", "Param 4", "Param 5", "Param 6" };
+              if (eff == 9)       { const char* n[] = { "Volume", "Pan", "Compress", "Select", "Efficiency", "Level" }; memcpy(names, n, sizeof(names)); }
+              else if (eff == 10) { const char* n[] = { "Volume", "Thresh", "Ratio", "Attack", "Release", "Makeup" }; memcpy(names, n, sizeof(names)); }
+              else if (eff == 11) { const char* n[] = { "Volume", "Width", "-", "-", "-", "-" }; memcpy(names, n, sizeof(names)); }
+              else if (eff == 12) { const char* n[] = { "Volume", "Input", "Output", "Depth", "Time", "-" }; memcpy(names, n, sizeof(names)); }
+              for (int k = 0; k < 6; ++k)
+                  fxKnobLbls[(size_t)k].setText(names[k], juce::dontSendNotification);
+          }
+
+          void ZynJuceEditor::setTab(int idx)
+          {
+              activeTab = idx;
+              tabOscBtn.setToggleState(idx == 0, juce::dontSendNotification);
+              tabSynthBtn.setToggleState(idx == 1, juce::dontSendNotification);
+              tabFxBtn.setToggleState(idx == 2, juce::dontSendNotification);
+
+              bool t0 = (idx == 0), t1 = (idx == 1), t2 = (idx == 2);
+              for (auto* c : std::initializer_list<juce::Component*>{
+                       &baseWaveBox, &baseWaveLbl, &shapePosKnob, &shapePosLbl, &wtBox, &wtLbl,
+                       &refreshWtBtn, &zwavBox, &zwavLbl, &zwavNameEdit, &saveZwavBtn, &loadZwavBtn })
+                  c->setVisible(t0);
+              for (auto* s : harmSliders) s->setVisible(t0);
+
+              for (auto* c : std::initializer_list<juce::Component*>{
+                       &adEnableBtn, &subEnableBtn, &padEnableBtn, &partVolKnob, &partVolLbl,
+                       &cutoffKnob, &cutoffLbl, &resKnob, &resLbl, &atkKnob, &atkLbl,
+                       &decKnob, &decLbl, &susKnob, &susLbl, &relKnob, &relLbl })
+                  c->setVisible(t1);
+
+              for (auto* c : std::initializer_list<juce::Component*>{
+                       &fxSlotBox, &fxSlotLbl, &fxTypeBox, &fxTypeLbl, &fxPresetBox, &fxPresetLbl })
+                  c->setVisible(t2);
+              for (int k = 0; k < 6; ++k) {
+                  fxKnobs[(size_t)k].setVisible(t2);
+                  fxKnobLbls[(size_t)k].setVisible(t2);
+              }
+              repaint();
+          }
+
+          void ZynJuceEditor::timerCallback()
+          {
+              if (activeTab == 0) {
+                  proc.getOscWaveform(scopeSamples);
+                  repaint(scopeRect);
+              }
+          }
+
+          void ZynJuceEditor::paint(juce::Graphics& g)
+          {
+              g.fillAll(juce::Colour(0xff101720));
+              g.setColour(juce::Colour(0xff17212e));
+              g.fillRect(0, 0, getWidth(), 58);
+
+              g.setColour(juce::Colour(0xff00d492));
+              g.setFont(juce::Font(20.0f, juce::Font::bold));
+              g.drawText("ZYNNM XT", 14, 10, 140, 36, juce::Justification::centredLeft);
+
+              if (activeTab == 0 && !scopeRect.isEmpty()) {
+                  g.setColour(juce::Colour(0xff0b1017));
+                  g.fillRoundedRectangle(scopeRect.toFloat(), 6.0f);
+                  g.setColour(juce::Colour(0xff233346));
+                  g.drawRoundedRectangle(scopeRect.toFloat(), 6.0f, 1.0f);
+
+                  if (!scopeSamples.empty()) {
+                      juce::Path wave;
+                      float midY = (float)scopeRect.getCentreY();
+                      float amp  = (float)scopeRect.getHeight() * 0.42f;
+                      for (size_t i = 0; i < scopeSamples.size(); ++i) {
+                          float px = (float)scopeRect.getX() + 6.0f + ((float)i / 255.0f) * ((float)scopeRect.getWidth() - 12.0f);
+                          float py = midY - juce::jlimit(-1.0f, 1.0f, scopeSamples[i]) * amp;
+                          if (i == 0) wave.startNewSubPath(px, py);
+                          else wave.lineTo(px, py);
+                      }
+                      g.setColour(juce::Colour(0xff00d492));
+                      g.strokePath(wave, juce::PathStrokeType(2.0f));
+                  }
+              }
+          }
+
+          void ZynJuceEditor::resized()
+          {
+              tabOscBtn.setBounds(160, 14, 130, 30);
+              tabSynthBtn.setBounds(298, 14, 100, 30);
+              tabFxBtn.setBounds(406, 14, 100, 30);
+              panicBtn.setBounds(520, 14, 70, 30);
+              masterVolLbl.setBounds(790, 2, 90, 16);
+              masterVol.setBounds(795, 16, 80, 42);
+
+              keyboard.setBounds(8, getHeight() - 78, getWidth() - 16, 70);
+
+              // Tab 0
+              scopeRect = { 16, 72, 420, 160 };
+              baseWaveLbl.setBounds(452, 72, 120, 20);
+              baseWaveBox.setBounds(452, 94, 180, 26);
+              shapePosLbl.setBounds(650, 72, 110, 18);
+              shapePosKnob.setBounds(660, 90, 90, 80);
+
+              wtLbl.setBounds(452, 140, 180, 20);
+              wtBox.setBounds(452, 162, 180, 26);
+              refreshWtBtn.setBounds(644, 162, 80, 26);
+
+              zwavLbl.setBounds(452, 200, 180, 20);
+              zwavNameEdit.setBounds(452, 222, 140, 26);
+              saveZwavBtn.setBounds(598, 222, 90, 26);
+              zwavBox.setBounds(452, 256, 140, 26);
+              loadZwavBtn.setBounds(598, 256, 90, 26);
+
+              int hx = 16;
+              for (int h = 0; h < harmSliders.size(); ++h)
+                  harmSliders[h]->setBounds(hx + h * 26, 250, 22, 210);
+
+              // Tab 1
+              adEnableBtn.setBounds(24, 80, 100, 26);
+              subEnableBtn.setBounds(130, 80, 100, 26);
+              padEnableBtn.setBounds(236, 80, 100, 26);
+              struct { juce::Slider* s; juce::Label* l; } sk[] = {
+                  { &partVolKnob, &partVolLbl }, { &cutoffKnob, &cutoffLbl }, { &resKnob, &resLbl },
+                  { &atkKnob, &atkLbl }, { &decKnob, &decLbl }, { &susKnob, &susLbl }, { &relKnob, &relLbl }
+              };
+              for (int i = 0; i < 7; ++i) {
+                  sk[i].l->setBounds(24 + i * 118, 140, 100, 20);
+                  sk[i].s->setBounds(24 + i * 118, 164, 100, 96);
+              }
+
+              // Tab 2
+              fxSlotLbl.setBounds(24, 80, 140, 20);
+              fxSlotBox.setBounds(24, 104, 160, 28);
+              fxTypeLbl.setBounds(200, 80, 140, 20);
+              fxTypeBox.setBounds(200, 104, 190, 28);
+              fxPresetLbl.setBounds(406, 80, 120, 20);
+              fxPresetBox.setBounds(406, 104, 140, 28);
+              for (int k = 0; k < 6; ++k) {
+                  fxKnobLbls[(size_t)k].setBounds(24 + k * 135, 170, 110, 20);
+                  fxKnobs[(size_t)k].setBounds(24 + k * 135, 194, 110, 100);
+              }
+          }
+          CPP_EOF
+
+      - name: Build 32-bit ZYNNM XT JUCE 6 (Standalone & VST3)
+        run: |
+          set -e
+          cmake -S source/zynnm-juce -B work/build-zynnm-juce -G Ninja \
+            -DCMAKE_SYSTEM_NAME=Windows \
+            -DCMAKE_SYSTEM_PROCESSOR=i686 \
+            -DCMAKE_C_COMPILER=${CC} \
+            -DCMAKE_CXX_COMPILER=${CXX} \
+            -DCMAKE_RC_COMPILER=${WINDRES} \
+            -DCMAKE_FIND_ROOT_PATH="/usr/${HOST};${PREFIX_PATH}" \
+            -DCMAKE_FIND_ROOT_PATH_MODE_PROGRAM=NEVER \
+            -DCMAKE_FIND_ROOT_PATH_MODE_LIBRARY=ONLY \
+            -DCMAKE_FIND_ROOT_PATH_MODE_INCLUDE=ONLY \
+            -DJUCE_DIR="${JUCE_DIR}" \
+            -DZYN_SRC_DIR="${{ github.workspace }}/source/zynaddsubfx" \
+            -DZYN_BIN_DIR="${{ github.workspace }}/work/build-zyn-core" \
+            -DPREFIX_PATH="${PREFIX_PATH}" \
+            -DCMAKE_C_FLAGS="${CORE2_FLAGS}" \
+            -DCMAKE_CXX_FLAGS="-include cstdint ${CORE2_FLAGS}" \
+            -DCMAKE_SHARED_LINKER_FLAGS="${STATIC_LDFLAGS}" \
+            -DCMAKE_EXE_LINKER_FLAGS="${STATIC_LDFLAGS}" \
+            -DCMAKE_BUILD_TYPE=Release
+          cmake --build work/build-zynnm-juce -j$(nproc)
 
       - name: Verify 32-bit PE32 (Intel 80386) Binaries
         run: |
           set -e
-          VST_DLL=$(find work/build-zyn-win32 -name "ZynAddSubFX.dll" | head -n 1)
-          test -n "$VST_DLL"
-          for bin in \
-            source/mruby-zest-build/libzest.dll \
-            source/mruby-zest-build/zest.exe \
-            "$VST_DLL" \
-            work/build-zyn-win32/src/zynaddsubfx.exe; do
+          EXE_BIN=$(find work/build-zynnm-juce -name "ZYNNM XT.exe" | head -n 1)
+          VST3_BIN=$(find work/build-zynnm-juce -name "ZYNNM XT.vst3" -type f | head -n 1)
+          test -n "$EXE_BIN"
+          test -n "$VST3_BIN"
+          for bin in "$EXE_BIN" "$VST3_BIN"; do
             echo "Checking $bin..."
-            test -f "$bin"
             INFO=$(file "$bin")
             echo "  $INFO"
             echo "$INFO" | grep -q "PE32 executable"
@@ -2415,33 +2374,21 @@ jobs:
             fi
           done
 
-      - name: Package Windows 7 32-bit Zip Artifact
+      - name: Package Windows 7 32-bit JUCE 6 Zip Artifact
         run: |
           set -e
-          DIST="dist/ZYNNM-XT-Zest-win32-core2"
-          mkdir -p "${DIST}/qml" "${DIST}/font" "${DIST}/schema"
-          touch "${DIST}/qml/MainWindow.qml"
+          DIST="dist/ZYNNM-XT-JUCE6-win32-core2"
+          mkdir -p "${DIST}/Wavetables" "${DIST}/Waveforms"
 
-          # mruby-zest UI runtime
-          cp source/mruby-zest-build/libzest.dll "${DIST}/"
-          cp source/mruby-zest-build/zest.exe "${DIST}/zyn-fusion.exe"
-          find source/mruby-zest-build/deps/nanovg -type f -name '*.ttf' -exec cp {} "${DIST}/font/" \;
-          cp source/mruby-zest-build/src/osc-bridge/schema/test.json "${DIST}/schema/"
-          rm -f "${DIST}/qml/LocalPropTest.qml" "${DIST}/qml/FilterView.qml"
+          EXE_BIN=$(find work/build-zynnm-juce -name "ZYNNM XT.exe" | head -n 1)
+          VST3_DIR=$(find work/build-zynnm-juce -name "ZYNNM XT.vst3" -type d | head -n 1)
+          cp "$EXE_BIN" "${DIST}/ZYNNM-XT.exe"
+          cp -r "$VST3_DIR" "${DIST}/"
 
-          # ZYNNM XT standalone & VST2 plugin
-          cp work/build-zyn-win32/src/zynaddsubfx.exe "${DIST}/ZYNNM-XT.exe"
-          VST_DLL=$(find work/build-zyn-win32 -name "ZynAddSubFX.dll" | head -n 1)
-          cp "$VST_DLL" "${DIST}/ZYNNM-XT.dll"
-
-          # Presets / Banks
           if [ -d "source/zynaddsubfx/instruments/banks" ]; then
             cp -a source/zynaddsubfx/instruments/banks "${DIST}/"
-          elif [ -d "source/zynaddsubfx/instruments" ]; then
-            cp -a source/zynaddsubfx/instruments "${DIST}/"
           fi
 
-          # Recursively bundle all non-system MinGW/dependency DLLs (including transitive deps like libgcc_s_dw2-1.dll)
           python3 - <<PYEOF
           import os, re, shutil, subprocess
           from pathlib import Path
@@ -2460,17 +2407,15 @@ jobs:
                               return p
               return None
 
-          queue = [dist / n for n in ("libzest.dll", "zyn-fusion.exe", "ZYNNM-XT.exe", "ZYNNM-XT.dll")]
+          queue = [dist / "ZYNNM-XT.exe"] + list(dist.rglob("*.vst3"))
           seen = set()
           while queue:
               cur = queue.pop(0)
-              if cur in seen or not cur.exists():
+              if cur in seen or not cur.is_file():
                   continue
               seen.add(cur)
               out = subprocess.check_output([f"{host}-objdump", "-p", str(cur)], text=True, errors="replace")
-              imports = re.findall(r"DLL Name:\s*(\S+)", out)
-              print(f"=== DLL imports for {cur.name}: {imports} ===")
-              for dll in imports:
+              for dll in re.findall(r"DLL Name:\s*(\S+)", out):
                   target = dist / dll
                   if not target.exists():
                       src = find_dll(dll)
@@ -2480,14 +2425,13 @@ jobs:
                           queue.append(target)
           PYEOF
 
-          date -u +"ZYNNM XT + mruby-zest win32 (Core 2 Duo / Win7) built %Y-%m-%d %H:%M UTC" > "${DIST}/VERSION.txt"
-
+          date -u +"ZYNNM XT JUCE 6.1.6 win32 (Core 2 Duo / Win7) built %Y-%m-%d %H:%M UTC" > "${DIST}/VERSION.txt"
           mkdir -p artifacts
-          (cd dist && zip -q -r ../artifacts/ZYNNM-XT-Zest-win32-core2.zip ZYNNM-XT-Zest-win32-core2)
-          ls -lh artifacts/ZYNNM-XT-Zest-win32-core2.zip
+          (cd dist && zip -q -r ../artifacts/ZYNNM-XT-JUCE6-win32-core2.zip ZYNNM-XT-JUCE6-win32-core2)
+          ls -lh artifacts/ZYNNM-XT-JUCE6-win32-core2.zip
 
-      - name: Upload 32-bit Windows 7 Artifact
+      - name: Upload 32-bit Windows 7 JUCE 6 Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: ZYNNM-XT-Zest-win32-core2
-          path: artifacts/ZYNNM-XT-Zest-win32-core2.zip
+          name: ZYNNM-XT-JUCE6-win32-core2
+          path: artifacts/ZYNNM-XT-JUCE6-win32-core2.zip

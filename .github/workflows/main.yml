@@ -2221,6 +2221,18 @@ jobs:
                   )
                   uv_win_h.write_text(uv_txt, encoding="utf-8")
 
+          # 4b. Fix undefined symbol `superhack` in src/mruby-widget-lib/src/api.c
+          api_c = zest_root / "src/mruby-widget-lib/src/api.c"
+          if api_c.exists():
+              api_txt = api_c.read_text(encoding="utf-8")
+              if "extern char superhack[];" in api_txt:
+                  api_txt = api_txt.replace(
+                      "extern char superhack[];",
+                      'char superhack[4096] = "[FATAL ERROR] mruby-zest cannot continue";',
+                      1
+                  )
+                  api_c.write_text(api_txt, encoding="utf-8")
+
           # 4. Fix pugl_win.cpp window class reuse & child window flags for DAW embedding
           pugl_path = zest_root / "deps/pugl/pugl/pugl_win.cpp"
           if pugl_path.exists():

@@ -2192,13 +2192,15 @@ jobs:
           )
 
           target_link_libraries(ZYNNM_XT PRIVATE
+              -Wl,--start-group
               "${ZYN_CORE_LIB}"
-              "${RTOSC_LIB}"
               "${RTOSC_CPP_LIB}"
+              "${RTOSC_LIB}"
               "${PREFIX_PATH}/lib/libfftw3.a"
               "${PREFIX_PATH}/lib/libmxml.a"
               "${PREFIX_PATH}/lib/liblo.a"
               "${PREFIX_PATH}/lib/libzlibstatic.a"
+              -Wl,--end-group
               juce::juce_audio_utils
               juce::juce_gui_basics
               ws2_32
@@ -2301,6 +2303,14 @@ jobs:
               void waveStart() {}
               void waveStop() {}
           }
+          }
+
+          // The core library was built without the FLTK GUI; MiddleWare still references these three GUI hooks.
+          // We have no FLTK window, so they do nothing (the JUCE editor is the user interface).
+          namespace GUI {
+              void  raiseUi(void*, const char*) {}
+              void  raiseUi(void*, const char*, const char*, ...) {}
+              void* genOscInterface(zyn::MiddleWare*) { return nullptr; }
           }
 
           ZynJuceProcessor::ZynJuceProcessor()

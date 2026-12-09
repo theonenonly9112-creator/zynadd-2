@@ -3266,9 +3266,7 @@ jobs:
             -DCMAKE_EXE_LINKER_FLAGS="${STATIC_LDFLAGS}" \
             -DCMAKE_SHARED_LINKER_FLAGS="${STATIC_LDFLAGS}" \
             -DCMAKE_MODULE_LINKER_FLAGS="${STATIC_LDFLAGS}"
-          cmake --build work/build-zynnm-juce --target ZYNNM_XT_Standalone ZYNNM_XT_VST3 -j4
-          echo "=== Building VST2 .dll ==="
-          cmake --build work/build-zynnm-juce --target ZYNNM_XT_VST -j4 || echo "::warning::VST2 target failed, Standalone and VST3 succeeded"
+          cmake --build work/build-zynnm-juce -j4
 
       - name: Collect files & Verify 32-bit PE32 (Intel 80386)
         run: |

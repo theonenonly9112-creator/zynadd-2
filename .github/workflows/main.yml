@@ -2441,18 +2441,44 @@ jobs:
             cp -a source/zynaddsubfx/instruments "${DIST}/"
           fi
 
-          # Bundle any non-system MinGW runtime DLLs if still dynamically referenced
-          for bin in "${DIST}/libzest.dll" "${DIST}/zyn-fusion.exe" "${DIST}/ZYNNM-XT.exe" "${DIST}/ZYNNM-XT.dll"; do
-            echo "=== DLL imports for $(basename "$bin") ==="
-            ${HOST}-objdump -p "$bin" | grep "DLL Name:" || true
-            for dll in $(${HOST}-objdump -p "$bin" | grep "DLL Name:" | awk '{print $3}'); do
-              found=$(find /usr/lib/gcc/${HOST} /usr/${HOST} "${PREFIX_PATH}/bin" -name "$dll" 2>/dev/null | head -n 1 || true)
-              if [ -n "$found" ] && [ ! -f "${DIST}/$dll" ]; then
-                cp "$found" "${DIST}/"
-                echo "Bundled runtime DLL: $dll"
-              fi
-            done
-          done
+          # Recursively bundle all non-system MinGW/dependency DLLs (including transitive deps like libgcc_s_dw2-1.dll)
+          python3 - <<PYEOF
+          import os, re, shutil, subprocess
+          from pathlib import Path
+
+          dist = Path("${DIST}")
+          host = os.environ["HOST"]
+          prefix_bin = Path(os.environ["PREFIX_PATH"]) / "bin"
+          search_roots = [Path(f"/usr/lib/gcc/{host}"), Path(f"/usr/{host}"), prefix_bin]
+
+          def find_dll(name):
+              lname = name.lower()
+              for root in search_roots:
+                  if root.exists():
+                      for p in root.rglob("*"):
+                          if p.is_file() and p.name.lower() == lname:
+                              return p
+              return None
+
+          queue = [dist / n for n in ("libzest.dll", "zyn-fusion.exe", "ZYNNM-XT.exe", "ZYNNM-XT.dll")]
+          seen = set()
+          while queue:
+              cur = queue.pop(0)
+              if cur in seen or not cur.exists():
+                  continue
+              seen.add(cur)
+              out = subprocess.check_output([f"{host}-objdump", "-p", str(cur)], text=True, errors="replace")
+              imports = re.findall(r"DLL Name:\s*(\S+)", out)
+              print(f"=== DLL imports for {cur.name}: {imports} ===")
+              for dll in imports:
+                  target = dist / dll
+                  if not target.exists():
+                      src = find_dll(dll)
+                      if src:
+                          shutil.copy2(src, target)
+                          print(f"Bundled runtime DLL: {dll} <- {src}")
+                          queue.append(target)
+          PYEOF
 
           date -u +"ZYNNM XT + mruby-zest win32 (Core 2 Duo / Win7) built %Y-%m-%d %H:%M UTC" > "${DIST}/VERSION.txt"
 

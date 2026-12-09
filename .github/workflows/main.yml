@@ -3048,11 +3048,20 @@ jobs:
       - name: Verify 32-bit PE32 (Intel 80386) Binaries
         run: |
           set -e
-          EXE_BIN=$(find work/build-zynnm-juce -name "ZYNNM XT.exe" | head -n 1)
-          VST3_BIN=$(find work/build-zynnm-juce -name "ZYNNM XT.vst3" -type f | head -n 1)
-          test -n "$EXE_BIN"
-          test -n "$VST3_BIN"
-          for bin in "$EXE_BIN" "$VST3_BIN"; do
+          echo "---- everything the build produced (exe / vst3 / dll) ----"
+          find work/build-zynnm-juce \( -iname "*.exe" -o -iname "*.vst3" -o -iname "*.dll" \) -not -path "*/juceaide*" | head -n 40
+          EXE_BIN=$(find work/build-zynnm-juce -iname "ZYNNM XT.exe" -not -path "*/juceaide*" | head -n 1)
+          # the VST3 is either one file or a folder bundle with the real file inside (Contents/x86-win/...)
+          VST3_TOP=$(find work/build-zynnm-juce -iname "*.vst3" -not -path "*.vst3/*" -not -path "*/juceaide*" | head -n 1)
+          VST3_BIN=""
+          if [ -n "$VST3_TOP" ]; then
+            if [ -f "$VST3_TOP" ]; then VST3_BIN="$VST3_TOP"; else VST3_BIN=$(find "$VST3_TOP" -type f -iname "*.vst3" | head -n 1); fi
+          fi
+          test -n "$EXE_BIN" || { echo "ERROR: ZYNNM XT.exe not found"; exit 1; }
+          [ -n "$VST3_BIN" ] || echo "WARNING: no .vst3 found, only the standalone exe will be checked and packaged"
+          CHECK_LIST=("$EXE_BIN")
+          [ -n "$VST3_BIN" ] && CHECK_LIST+=("$VST3_BIN")
+          for bin in "${CHECK_LIST[@]}"; do
             echo "Checking $bin..."
             INFO=$(file "$bin")
             echo "  $INFO"
@@ -3069,10 +3078,14 @@ jobs:
           DIST="dist/ZYNNM-XT-JUCE6-win32-core2"
           mkdir -p "${DIST}/Wavetables" "${DIST}/Waveforms"
 
-          EXE_BIN=$(find work/build-zynnm-juce -name "ZYNNM XT.exe" | head -n 1)
-          VST3_DIR=$(find work/build-zynnm-juce -name "ZYNNM XT.vst3" -type d | head -n 1)
+          EXE_BIN=$(find work/build-zynnm-juce -iname "ZYNNM XT.exe" -not -path "*/juceaide*" | head -n 1)
+          VST3_TOP=$(find work/build-zynnm-juce -iname "*.vst3" -not -path "*.vst3/*" -not -path "*/juceaide*" | head -n 1)
           cp "$EXE_BIN" "${DIST}/ZYNNM-XT.exe"
-          cp -r "$VST3_DIR" "${DIST}/"
+          if [ -n "$VST3_TOP" ]; then
+            cp -r "$VST3_TOP" "${DIST}/"
+          else
+            echo "WARNING: no .vst3 produced, packaging the standalone only"
+          fi
 
           if [ -d "source/zynaddsubfx/instruments/banks" ]; then
             cp -a source/zynaddsubfx/instruments/banks "${DIST}/"

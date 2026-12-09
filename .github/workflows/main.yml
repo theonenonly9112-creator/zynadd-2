@@ -45,6 +45,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             build-essential cmake ninja-build autoconf automake libtool \
             pkg-config git file curl zip unzip bzip2 \
+            libfreetype6-dev libx11-dev libxext-dev libxrandr-dev libxinerama-dev libxcursor-dev \
             binutils-mingw-w64-i686 gcc-mingw-w64-i686 g++-mingw-w64-i686
 
       - name: Cache 32-bit Core2 Dependencies & JUCE 6.1.6
@@ -54,7 +55,7 @@ jobs:
           path: |
             ${{ env.PREFIX_PATH }}
             ${{ env.JUCE_DIR }}
-          key: win32-core2-juce6-deps-v1-${{ hashFiles('.github/workflows/build-zynnm-xt-juce6-win32.yml') }}
+          key: win32-core2-juce6-deps-v1
 
       - name: Build Static Dependencies (zlib, mxml, fftw3, liblo) & Fetch JUCE 6.1.6
         if: steps.cache-deps.outputs.cache-hit != 'true'

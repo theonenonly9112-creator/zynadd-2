@@ -2397,10 +2397,12 @@ jobs:
       - name: Verify 32-bit PE32 (Intel 80386) Binaries
         run: |
           set -e
+          VST_DLL=$(find work/build-zyn-win32 -name "ZynAddSubFX.dll" | head -n 1)
+          test -n "$VST_DLL"
           for bin in \
             source/mruby-zest-build/libzest.dll \
             source/mruby-zest-build/zest.exe \
-            work/build-zyn-win32/src/Plugin/ZynAddSubFX/vst/ZynAddSubFX.dll \
+            "$VST_DLL" \
             work/build-zyn-win32/src/zynaddsubfx.exe; do
             echo "Checking $bin..."
             test -f "$bin"
@@ -2429,7 +2431,8 @@ jobs:
 
           # ZYNNM XT standalone & VST2 plugin
           cp work/build-zyn-win32/src/zynaddsubfx.exe "${DIST}/ZYNNM-XT.exe"
-          cp work/build-zyn-win32/src/Plugin/ZynAddSubFX/vst/ZynAddSubFX.dll "${DIST}/ZYNNM-XT.dll"
+          VST_DLL=$(find work/build-zyn-win32 -name "ZynAddSubFX.dll" | head -n 1)
+          cp "$VST_DLL" "${DIST}/ZYNNM-XT.dll"
 
           # Presets / Banks
           if [ -d "source/zynaddsubfx/instruments/banks" ]; then

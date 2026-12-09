@@ -29,6 +29,7 @@ jobs:
           suppress-deprecation-warnings: msystem-mingw32
           install: >-
             base-devel
+            git
             curl
             tar
             bzip2

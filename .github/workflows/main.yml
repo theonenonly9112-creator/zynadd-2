@@ -2182,6 +2182,7 @@ jobs:
               JUCE_USE_CURL=0
               JUCE_DISPLAY_SPLASH_SCREEN=0
               JUCE_MODAL_LOOPS_PERMITTED=1
+              JUCE_USE_WINDOWS_MEDIA_FORMAT=0
               _WIN32_WINNT=0x0601
               WINVER=0x0601
           )
@@ -2500,7 +2501,7 @@ jobs:
               char* data = nullptr;
               int sz = master->getalldata(&data);
               if (data && sz > 0) {
-                  destData.replaceAll(data, (size_t)sz);
+                  destData.replaceWith(data, (size_t)sz);
                   std::free(data);
               }
           }

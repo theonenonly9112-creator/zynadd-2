@@ -2999,11 +2999,23 @@ jobs:
             -DRTOSC_CPP_LIB="$RTOSC_CPP_LIB" \
             -DPREFIX_PATH="${PREFIX_PATH}" \
             -DCMAKE_C_FLAGS="${CORE2_FLAGS}" \
-            -DCMAKE_CXX_FLAGS="-include cstdint -include utility ${CORE2_FLAGS}" \
+            -DCMAKE_CXX_FLAGS="-include cstdint -include utility -w ${CORE2_FLAGS}" \
             -DCMAKE_SHARED_LINKER_FLAGS="${STATIC_LDFLAGS}" \
             -DCMAKE_EXE_LINKER_FLAGS="${STATIC_LDFLAGS}" \
             -DCMAKE_BUILD_TYPE=Release
-          cmake --build work/build-zynnm-juce -j$(nproc)
+          # -k 0 = keep going after the first error so ALL errors show; the log is saved and the real errors are
+          # printed in a short summary at the end (the NOMINMAX "redefined" lines are only harmless warnings).
+          set +e
+          cmake --build work/build-zynnm-juce -j$(nproc) -- -k 0 > build-juce.log 2>&1
+          RC=$?
+          set -e
+          if [ "$RC" -ne 0 ]; then
+            echo "================ REAL ERRORS (summary) ================"
+            grep -n -E "error:|error |undefined reference|cannot find|No such file|FAILED:|fatal" build-juce.log | grep -v -i "warning" | head -n 80 || true
+            echo "================ last 60 lines of the log ================"
+            tail -n 60 build-juce.log
+            exit "$RC"
+          fi
 
       - name: Verify 32-bit PE32 (Intel 80386) Binaries
         run: |

@@ -523,6 +523,1056 @@ jobs:
                   // clipping: the positive half is rounded, the negative half is cut (like a triode), then the compression
                   float v = x;
                   if(v > 0.0f)
+                      v = sinf(sinf(v * halfpi) * halfpi) / (1.0f + clip) * cliname: Build Windows 32-bit (ZYNNM XT JUCE 6.0.8 - Standalone, VST3 & VST2)
+# JUCE 6.0.8 port of build-win32-stable.yml for Windows 7 Ultimate 32-bit (Intel Core 2 Duo E7200, SSE4.1, NO AVX).
+# Keeps the exact ZYNNM XT engine features:
+#   - 4 new effects: Satana (#9), ZynComp (#10), StereoWide (#11), ZynMultiComp (#12)
+#   - Wavetables: Serum .wav wavetable loader, 8 new base waveforms + Table + Abstract pulse
+#   - .zwav harmonic saving & loading in PresetsStore
+#   - SubSynth zero-harmonic crash fix (Stage 12)
+# Replaces FLTK UI with lightweight JUCE 6.0.8 2D software-rendered UI (no OpenGL, no mruby).
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: msys2 {0}
+    env:
+      CORE2_FLAGS: "-march=core2 -msse4.1 -mstackrealign -O2 -D_WIN32_WINNT=0x0601 -DWINVER=0x0601"
+      STATIC_LDFLAGS: "-static-libgcc -static-libstdc++ -Wl,-Bstatic -lwinpthread -Wl,-Bdynamic"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW32
+          update: true
+          suppress-deprecation-warnings: msystem-mingw32
+          install: >-
+            base-devel
+            git
+            curl
+            tar
+            bzip2
+            zip
+            python
+            mingw-w64-i686-toolchain
+            mingw-w64-i686-cmake
+            mingw-w64-i686-ninja
+            mingw-w64-i686-zlib
+            mingw-w64-i686-pkgconf
+
+      - name: Build fftw
+        run: |
+          mkdir -p $HOME/deps && cd $HOME/deps
+          curl -fLO https://www.fftw.org/fftw-3.3.10.tar.gz
+          tar xzf fftw-3.3.10.tar.gz && cd fftw-3.3.10
+          CFLAGS="${CORE2_FLAGS}" ./configure --prefix=/mingw32 --enable-static --disable-shared --enable-sse2 --with-our-malloc --disable-fortran
+          make -j4 && make install
+
+      - name: Build mxml
+        run: |
+          cd $HOME/deps
+          curl -fLO https://github.com/michaelrsweet/mxml/releases/download/v2.12/mxml-2.12.tar.gz
+          tar xzf mxml-2.12.tar.gz && cd mxml-2.12
+          CFLAGS="${CORE2_FLAGS} -include io.h -Wno-error=implicit-function-declaration" ./configure --prefix=/mingw32 --disable-shared
+          make libmxml.a
+          cp mxml.h /mingw32/include/
+          cp libmxml.a /mingw32/lib/
+          mkdir -p /mingw32/lib/pkgconfig
+          cat > /mingw32/lib/pkgconfig/mxml.pc <<PCEOF
+          prefix=/mingw32
+          libdir=\${prefix}/lib
+          includedir=\${prefix}/include
+          Name: mxml
+          Description: Mini-XML library
+          Version: 2.12
+          Libs: -L\${libdir} -lmxml
+          Cflags: -I\${includedir}
+          PCEOF
+
+      - name: Build liblo
+        env:
+          CFLAGS: "-march=core2 -msse4.1 -mstackrealign -O2 -D_WIN32_WINNT=0x0601 -DWINVER=0x0601 -Wno-error=implicit-function-declaration -Wno-error=int-conversion"
+        run: |
+          cd $HOME/deps
+          curl -fLO https://github.com/radarsat1/liblo/releases/download/0.32/liblo-0.32.tar.gz
+          tar xzf liblo-0.32.tar.gz && cd liblo-0.32
+          python3 - <<'PYEOF'
+          import re
+          p = 'src/server.c'
+          s = open(p).read()
+          n = len(re.findall(r'\bbind\s*\(', s))
+          print('liblo server.c: bind() calls found:', n)
+          if n > 0:
+              s = re.sub(r'\bbind\s*\(', 'zyn_bind_loopback(', s)
+              helper = r'''
+          #ifdef _WIN32
+          #include <ws2tcpip.h>
+          #endif
+          /* ZYNNM XT: bind wildcard sockets to 127.0.0.1 so Windows Firewall does not prompt */
+          static int zyn_bind_loopback(int fd, const struct sockaddr *addr, int len)
+          {
+              if(addr && addr->sa_family == AF_INET && len >= (int)sizeof(struct sockaddr_in)) {
+                  struct sockaddr_in a4;
+                  memcpy(&a4, addr, sizeof(a4));
+                  if(a4.sin_addr.s_addr == htonl(INADDR_ANY)) {
+                      a4.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+                      return bind(fd, (struct sockaddr *)&a4, len);
+                  }
+              }
+              if(addr && addr->sa_family == AF_INET6 && len >= (int)sizeof(struct sockaddr_in6)) {
+                  struct sockaddr_in6 a6;
+                  static const unsigned char zero16[16] = {0};
+                  memcpy(&a6, addr, sizeof(a6));
+                  if(memcmp(&a6.sin6_addr, zero16, 16) == 0) {
+                      a6.sin6_addr = in6addr_loopback;
+                      return bind(fd, (struct sockaddr *)&a6, len);
+                  }
+              }
+              return bind(fd, addr, len);
+          }
+          '''
+              lines = s.split('\n')
+              last = 0
+              for i, l in enumerate(lines[:250]):
+                  if l.startswith('#include'):
+                      last = i
+              lines.insert(last + 1, helper)
+              open(p, 'w').write('\n'.join(lines))
+              print('liblo server.c patched: bind() now goes through zyn_bind_loopback')
+          PYEOF
+          ./configure --prefix=/mingw32 --enable-static --disable-shared --disable-tests --disable-examples --disable-tools
+          make -j4 && make install
+
+      - name: Fetch & Patch JUCE 6.0.8
+        run: |
+          mkdir -p work && cd work
+          curl -fL https://github.com/juce-framework/JUCE/archive/refs/tags/6.0.8.tar.gz -o juce-6.0.8.tar.gz
+          tar xzf juce-6.0.8.tar.gz
+          python3 - <<'PYEOF'
+          for rel in [
+              "JUCE-6.0.8/modules/juce_core/system/juce_StandardHeader.h",
+              "JUCE-6.0.8/modules/juce_gui_basics/windows/juce_ComponentPeer.h",
+          ]:
+              with open(rel, "r", encoding="utf-8") as f:
+                  s = f.read()
+              prefix = "#pragma once\n#include <cstdint>\n#include <utility>\n"
+              if not s.startswith(prefix):
+                  with open(rel, "w", encoding="utf-8") as f:
+                      f.write(prefix + s)
+                  print("Patched", rel)
+          PYEOF
+
+      - name: Unpack source & SubSynth crash fix
+        run: |
+          set -e
+          mkdir -p source
+          TARBALL=$(find . -maxdepth 1 -name "zynaddsubfx-3.0.3*.tar.bz2" | head -n 1)
+          if [ -n "$TARBALL" ] && [ -f "$TARBALL" ]; then
+            echo "Using tarball: $TARBALL"
+            tar xjf "$TARBALL"
+            rm -rf source/zynaddsubfx
+            mv zynaddsubfx-3.0.3 source/zynaddsubfx
+          else
+            git config --global url."https://".insteadOf git://
+            git clone --depth 1 --branch 3.0.3 https://github.com/zynaddsubfx/zynaddsubfx.git source/zynaddsubfx
+            cd source/zynaddsubfx && git submodule update --init --recursive && cd ../..
+          fi
+          cd source/zynaddsubfx
+          python3 - <<'PYEOF'
+          S = 'src/Synth/SUBnote.cpp'
+          s = open(S, 'r', encoding='utf-8').read()
+          s = s.replace(
+              'void SUBnote::releasekey()\n{\n    AmpEnvelope->releasekey();',
+              'void SUBnote::releasekey()\n{\n    if(AmpEnvelope)\n        AmpEnvelope->releasekey();'
+          )
+          s = s.replace(
+              'void SUBnote::entomb(void)\n{\n    AmpEnvelope->forceFinish();',
+              'void SUBnote::entomb(void)\n{\n    if(AmpEnvelope)\n        AmpEnvelope->forceFinish();'
+          )
+          open(S, 'w', encoding='utf-8').write(s)
+          print('SubSynth zero-harmonic crash fix applied')
+          PYEOF
+
+      - name: Apply ZYNNM XT Engine Features (4 Effects, Wavetables, Waveforms, .zwav)
+        run: |
+          set -e
+          cd source/zynaddsubfx
+
+          cat > src/zyn_paths.h <<'ZYN_EOF'
+          #pragma once
+          #include <string>
+          #include <stdlib.h>
+          #include <sys/stat.h>
+          #ifdef _WIN32
+          #include <direct.h>
+          #endif
+
+          static inline void zynnm_mkdir(const std::string &p)
+          {
+          #ifdef _WIN32
+              _mkdir(p.c_str());
+          #else
+              mkdir(p.c_str(), 0755);
+          #endif
+          }
+
+          static inline bool zynnm_dir_exists(const std::string &p)
+          {
+              struct stat st;
+              return stat(p.c_str(), &st) == 0 && (st.st_mode & S_IFDIR);
+          }
+
+          static inline void zynnm_set_home_from_path(const char *path)
+          {
+              if(!path || (getenv("ZYNNM_HOME") && *getenv("ZYNNM_HOME")))
+                  return;
+              const std::string s(path);
+              const size_t k = s.find_last_of("\\/");
+              if(k == std::string::npos)
+                  return;
+              const std::string e = "ZYNNM_HOME=" + s.substr(0, k);
+          #ifdef _WIN32
+              _putenv(e.c_str());
+          #else
+              setenv("ZYNNM_HOME", s.substr(0, k).c_str(), 1);
+          #endif
+          }
+
+          static inline std::string zynnm_pick_dir(const char *envname, const char *leaf)
+          {
+              const char *env = getenv(envname);
+              if(env && *env) {
+                  const std::string d = env;
+                  zynnm_mkdir(d);
+                  return d;
+              }
+          #ifdef _WIN32
+              const char sep = '\\';
+          #else
+              const char sep = '/';
+          #endif
+              const char *zhome = getenv("ZYNNM_HOME");
+              if(zhome && *zhome) {
+                  const std::string d = std::string(zhome) + sep + leaf;
+                  if(!zynnm_dir_exists(d))
+                      zynnm_mkdir(d);
+                  if(zynnm_dir_exists(d))
+                      return d;
+              }
+          #ifdef _WIN32
+              const char *home = getenv("USERPROFILE");
+          #else
+              const char *home = getenv("HOME");
+          #endif
+              std::string base = home ? home : ".";
+              base += sep;
+              base += "ZYNNM XT";
+              zynnm_mkdir(base);
+              const std::string d = base + sep + leaf;
+              zynnm_mkdir(d);
+              return d;
+          }
+
+          static inline std::string zynnm_wavetable_dir()
+          {
+              static std::string dir;
+              if(dir.empty())
+                  dir = zynnm_pick_dir("ZYNNM_WAVETABLES", "Wavetables");
+              return dir;
+          }
+
+          static inline std::string zynnm_waveform_dir()
+          {
+              static std::string dir;
+              if(dir.empty())
+                  dir = zynnm_pick_dir("ZYNNM_WAVEFORMS", "Waveforms");
+              return dir;
+          }
+
+          static inline bool zynnm_safe_name(const std::string &n)
+          {
+              if(n.empty() || n.size() > 90)
+                  return false;
+              if(n[0] == '/' || n[0] == '\\' || n.find("..") != std::string::npos
+                 || n.find(':') != std::string::npos || n.find('\\') != std::string::npos)
+                  return false;
+              return true;
+          }
+          ZYN_EOF
+
+          cat > src/Effects/Satana.h <<'ZYN_EOF'
+          /*
+            ZYNNM XT - Satana.h - saturation effect
+            Based on the LADSPA plugin "Satana" by Jean Zundel <jzu@free.fr> (2012), GNU GPL version 3 or later.
+            Adapted as an effect of ZynAddSubFX (GNU GPL version 2 or later).
+          */
+          #ifndef SATANA_H
+          #define SATANA_H
+
+          #include "Effect.h"
+          #include "SatanaCore.h"
+
+          namespace zyn {
+
+          /**Satana saturation effect*/
+          class Satana:public Effect
+          {
+              public:
+                  Satana(EffectParams pars);
+                  ~Satana() {}
+                  void out(const Stereo<float *> &smp);
+                  void setpreset(unsigned char npreset);
+                  void changepar(int npar, unsigned char value);
+                  unsigned char getpar(int npar) const;
+                  void cleanup(void);
+
+                  static rtosc::Ports ports;
+
+              private:
+                  //Parameters
+                  unsigned char Pvolume;    //Volume or D/W
+                  unsigned char Pcompress;  //how many times the sine is applied   (0..127 -> 0..10)
+                  unsigned char Pselect;    //selectivity of the filtering          (0..127 -> 0..10)
+                  unsigned char Pefficiency;//size of the filter, 5 to 25 taps     (0..127 -> 5..25)
+                  unsigned char Plevel;     //output level                          (0..127 -> 0..1)
+
+                  void setvolume(unsigned char _Pvolume);
+
+                  SatanaCore chl, chr;
+          };
+
+          }
+
+          #endif
+          ZYN_EOF
+
+          cat > src/Effects/Satana.cpp <<'ZYN_EOF'
+          /*
+            ZYNNM XT - Satana.cpp - saturation effect
+            Based on the LADSPA plugin "Satana" by Jean Zundel <jzu@free.fr> (2012), GNU GPL version 3 or later.
+            Adapted as an effect of ZynAddSubFX (GNU GPL version 2 or later).
+          */
+
+          #include "Satana.h"
+          #include <cmath>
+          #include <rtosc/ports.h>
+          #include <rtosc/port-sugar.h>
+
+          namespace zyn {
+
+          #define rObject Satana
+          #define rBegin [](const char *msg, rtosc::RtData &d) {
+          #define rEnd }
+
+          rtosc::Ports Satana::ports = {
+              {"preset::i", rProp(parameter)
+                            rOptions(Warm, Crunch, Fire, Subtle)
+                            rDoc("Instrument Presets"), 0,
+                            rBegin;
+                            rObject *o = (rObject*)d.obj;
+                            if(rtosc_narguments(msg))
+                                o->setpreset(rtosc_argument(msg, 0).i);
+                            else
+                                d.reply(d.loc, "i", o->Ppreset);
+                            rEnd},
+              rEffParVol(rDefault(127)),
+              rEffParPan(),
+              rEffPar(Pcompress,   2, rShort("comp"), rLinear(0, 127), rDefault(13),
+                      "Compression (how many times the sine is applied)"),
+              rEffPar(Pselect,     3, rShort("sel"),  rLinear(0, 127), rDefault(64),
+                      "Selectivity (all harmonics ... only a few)"),
+              rEffPar(Pefficiency, 4, rShort("eff"),  rLinear(0, 127), rDefault(64),
+                      "Efficiency (size of the filter: 5 to 25 taps)"),
+              rEffPar(Plevel,      5, rShort("level"), rLinear(0, 127), rDefault(110),
+                      "Output level"),
+          };
+          #undef rBegin
+          #undef rEnd
+          #undef rObject
+
+          Satana::Satana(EffectParams pars)
+              :Effect(pars),
+                Pvolume(127),
+                Pcompress(13),
+                Pselect(64),
+                Pefficiency(64),
+                Plevel(110)
+          {
+              setpreset(Ppreset);
+              cleanup();
+          }
+
+          //Cleanup the effect
+          void Satana::cleanup(void)
+          {
+              chl.clear();
+              chr.clear();
+          }
+
+          //Effect output
+          void Satana::out(const Stereo<float *> &smp)
+          {
+              const int   compr = (Pcompress * 10 + 63) / 127;                 // 0..10
+              const float selec = Pselect * 10.0f / 127.0f;                    // 0..10
+              const int   effic = (Pefficiency * 10 + 63) / 127;               // 0..10 (5, 7 ... 25 taps)
+              const float gain  = Plevel / 127.0f;                             // 0..1
+
+              for(int i = 0; i < buffersize; ++i) {
+                  efxoutl[i] = chl.process(smp.l[i] * pangainL * 1.4142136f, compr, selec, effic, gain);
+                  efxoutr[i] = chr.process(smp.r[i] * pangainR * 1.4142136f, compr, selec, effic, gain);
+              }
+          }
+
+          //Parameter control
+          void Satana::setvolume(unsigned char _Pvolume)
+          {
+              Pvolume = _Pvolume;
+
+              if(insertion == 0) {
+                  outvolume = powf(0.01f, (1.0f - Pvolume / 127.0f)) * 4.0f;
+                  volume    = 1.0f;
+              }
+              else
+                  volume = outvolume = Pvolume / 127.0f;
+              if(Pvolume == 0)
+                  cleanup();
+          }
+
+          void Satana::setpreset(unsigned char npreset)
+          {
+              const int     PRESET_SIZE = 6;
+              const int     NUM_PRESETS = 4;
+              unsigned char presets[NUM_PRESETS][PRESET_SIZE] = {
+                  //Warm
+                  {127, 64, 13, 64, 64, 110},
+                  //Crunch
+                  {127, 64, 38, 51, 76, 100},
+                  //Fire
+                  {127, 64, 89, 38, 102, 90},
+                  //Subtle
+                  {64,  64, 6,  64, 38, 127}
+              };
+
+              if(npreset >= NUM_PRESETS)
+                  npreset = NUM_PRESETS - 1;
+              for(int n = 0; n < PRESET_SIZE; ++n)
+                  changepar(n, presets[npreset][n]);
+              if(!insertion) //lower the volume if this is system effect
+                  changepar(0, (int) (presets[npreset][0] / 1.5f));
+              Ppreset = npreset;
+              cleanup();
+          }
+
+          void Satana::changepar(int npar, unsigned char value)
+          {
+              switch(npar) {
+                  case 0:
+                      setvolume(value);
+                      break;
+                  case 1:
+                      setpanning(value);
+                      break;
+                  case 2:
+                      Pcompress = value;
+                      break;
+                  case 3:
+                      Pselect = value;
+                      break;
+                  case 4:
+                      Pefficiency = value;
+                      break;
+                  case 5:
+                      Plevel = value;
+                      break;
+              }
+          }
+
+          unsigned char Satana::getpar(int npar) const
+          {
+              switch(npar) {
+                  case 0:  return Pvolume;
+                  case 1:  return Ppanning;
+                  case 2:  return Pcompress;
+                  case 3:  return Pselect;
+                  case 4:  return Pefficiency;
+                  case 5:  return Plevel;
+                  default: return 0; //in case of bogus parameter number
+              }
+          }
+
+          }
+          ZYN_EOF
+
+          cat > src/Effects/SatanaCore.h <<'ZYN_EOF'
+          #pragma once
+          // ZYNNM XT - Satana saturation, the signal path.
+          // Based on the LADSPA plugin "Satana" by Jean Zundel <jzu@free.fr> (2012), GNU GPL version 3 or later.
+          // The original works on whole buffers; here every sample is handled as it arrives (a few samples of delay)
+          // so it works with the small blocks of the synth.
+          #include <cmath>
+
+          namespace zyn {
+
+          struct SatanaCore
+          {
+              enum { HLF = 12, LEN = 25, MASK = 31 };   // 25 filter taps, history of 32 samples
+
+              float    hist[32];
+              unsigned w;
+
+              SatanaCore() { clear(); }
+
+              void clear()
+              {
+                  for(int i = 0; i < 32; ++i)
+                      hist[i] = 0.0f;
+                  w = 0;
+              }
+
+              // compr 0..10 (how many times the sine is applied), selec 0..10 (how selective the filtering is),
+              // effic 0..10 (a row of the filter table: 5 to 25 taps), gain 0..1
+              inline float process(float x, int compr, float selec, int effic, float gain)
+              {
+                  static const float matrix[11][25] = {
+          #include "SatanaMatrix.inc"
+                  };
+                  const float halfpi = 1.57079632679489661923f;
+                  const float clip   = (float)compr / 5.0f;
+
+                  // clipping: the positive half is rounded, the negative half is cut (like a triode), then the compression
+                  float v = x;
+                  if(v > 0.0f)
+                      v = sinf(sinf(v * halfpi) * halfpi) / (1.0f + clip) * cliname: Build Windows 32-bit (ZYNNM XT JUCE 6.0.8 - Standalone, VST3 & VST2)
+# JUCE 6.0.8 port of build-win32-stable.yml for Windows 7 Ultimate 32-bit (Intel Core 2 Duo E7200, SSE4.1, NO AVX).
+# Keeps the exact ZYNNM XT engine features:
+#   - 4 new effects: Satana (#9), ZynComp (#10), StereoWide (#11), ZynMultiComp (#12)
+#   - Wavetables: Serum .wav wavetable loader, 8 new base waveforms + Table + Abstract pulse
+#   - .zwav harmonic saving & loading in PresetsStore
+#   - SubSynth zero-harmonic crash fix (Stage 12)
+# Replaces FLTK UI with lightweight JUCE 6.0.8 2D software-rendered UI (no OpenGL, no mruby).
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: msys2 {0}
+    env:
+      CORE2_FLAGS: "-march=core2 -msse4.1 -mstackrealign -O2 -D_WIN32_WINNT=0x0601 -DWINVER=0x0601"
+      STATIC_LDFLAGS: "-static-libgcc -static-libstdc++ -Wl,-Bstatic -lwinpthread -Wl,-Bdynamic"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW32
+          update: true
+          suppress-deprecation-warnings: msystem-mingw32
+          install: >-
+            base-devel
+            git
+            curl
+            tar
+            bzip2
+            zip
+            python
+            mingw-w64-i686-toolchain
+            mingw-w64-i686-cmake
+            mingw-w64-i686-ninja
+            mingw-w64-i686-zlib
+            mingw-w64-i686-pkgconf
+
+      - name: Build fftw
+        run: |
+          mkdir -p $HOME/deps && cd $HOME/deps
+          curl -fLO https://www.fftw.org/fftw-3.3.10.tar.gz
+          tar xzf fftw-3.3.10.tar.gz && cd fftw-3.3.10
+          CFLAGS="${CORE2_FLAGS}" ./configure --prefix=/mingw32 --enable-static --disable-shared --enable-sse2 --with-our-malloc --disable-fortran
+          make -j4 && make install
+
+      - name: Build mxml
+        run: |
+          cd $HOME/deps
+          curl -fLO https://github.com/michaelrsweet/mxml/releases/download/v2.12/mxml-2.12.tar.gz
+          tar xzf mxml-2.12.tar.gz && cd mxml-2.12
+          CFLAGS="${CORE2_FLAGS} -include io.h -Wno-error=implicit-function-declaration" ./configure --prefix=/mingw32 --disable-shared
+          make libmxml.a
+          cp mxml.h /mingw32/include/
+          cp libmxml.a /mingw32/lib/
+          mkdir -p /mingw32/lib/pkgconfig
+          cat > /mingw32/lib/pkgconfig/mxml.pc <<PCEOF
+          prefix=/mingw32
+          libdir=\${prefix}/lib
+          includedir=\${prefix}/include
+          Name: mxml
+          Description: Mini-XML library
+          Version: 2.12
+          Libs: -L\${libdir} -lmxml
+          Cflags: -I\${includedir}
+          PCEOF
+
+      - name: Build liblo
+        env:
+          CFLAGS: "-march=core2 -msse4.1 -mstackrealign -O2 -D_WIN32_WINNT=0x0601 -DWINVER=0x0601 -Wno-error=implicit-function-declaration -Wno-error=int-conversion"
+        run: |
+          cd $HOME/deps
+          curl -fLO https://github.com/radarsat1/liblo/releases/download/0.32/liblo-0.32.tar.gz
+          tar xzf liblo-0.32.tar.gz && cd liblo-0.32
+          python3 - <<'PYEOF'
+          import re
+          p = 'src/server.c'
+          s = open(p).read()
+          n = len(re.findall(r'\bbind\s*\(', s))
+          print('liblo server.c: bind() calls found:', n)
+          if n > 0:
+              s = re.sub(r'\bbind\s*\(', 'zyn_bind_loopback(', s)
+              helper = r'''
+          #ifdef _WIN32
+          #include <ws2tcpip.h>
+          #endif
+          /* ZYNNM XT: bind wildcard sockets to 127.0.0.1 so Windows Firewall does not prompt */
+          static int zyn_bind_loopback(int fd, const struct sockaddr *addr, int len)
+          {
+              if(addr && addr->sa_family == AF_INET && len >= (int)sizeof(struct sockaddr_in)) {
+                  struct sockaddr_in a4;
+                  memcpy(&a4, addr, sizeof(a4));
+                  if(a4.sin_addr.s_addr == htonl(INADDR_ANY)) {
+                      a4.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+                      return bind(fd, (struct sockaddr *)&a4, len);
+                  }
+              }
+              if(addr && addr->sa_family == AF_INET6 && len >= (int)sizeof(struct sockaddr_in6)) {
+                  struct sockaddr_in6 a6;
+                  static const unsigned char zero16[16] = {0};
+                  memcpy(&a6, addr, sizeof(a6));
+                  if(memcmp(&a6.sin6_addr, zero16, 16) == 0) {
+                      a6.sin6_addr = in6addr_loopback;
+                      return bind(fd, (struct sockaddr *)&a6, len);
+                  }
+              }
+              return bind(fd, addr, len);
+          }
+          '''
+              lines = s.split('\n')
+              last = 0
+              for i, l in enumerate(lines[:250]):
+                  if l.startswith('#include'):
+                      last = i
+              lines.insert(last + 1, helper)
+              open(p, 'w').write('\n'.join(lines))
+              print('liblo server.c patched: bind() now goes through zyn_bind_loopback')
+          PYEOF
+          ./configure --prefix=/mingw32 --enable-static --disable-shared --disable-tests --disable-examples --disable-tools
+          make -j4 && make install
+
+      - name: Fetch & Patch JUCE 6.0.8
+        run: |
+          mkdir -p work && cd work
+          curl -fL https://github.com/juce-framework/JUCE/archive/refs/tags/6.0.8.tar.gz -o juce-6.0.8.tar.gz
+          tar xzf juce-6.0.8.tar.gz
+          python3 - <<'PYEOF'
+          for rel in [
+              "JUCE-6.0.8/modules/juce_core/system/juce_StandardHeader.h",
+              "JUCE-6.0.8/modules/juce_gui_basics/windows/juce_ComponentPeer.h",
+          ]:
+              with open(rel, "r", encoding="utf-8") as f:
+                  s = f.read()
+              prefix = "#pragma once\n#include <cstdint>\n#include <utility>\n"
+              if not s.startswith(prefix):
+                  with open(rel, "w", encoding="utf-8") as f:
+                      f.write(prefix + s)
+                  print("Patched", rel)
+          PYEOF
+
+      - name: Unpack source & SubSynth crash fix
+        run: |
+          set -e
+          mkdir -p source
+          TARBALL=$(find . -maxdepth 1 -name "zynaddsubfx-3.0.3*.tar.bz2" | head -n 1)
+          if [ -n "$TARBALL" ] && [ -f "$TARBALL" ]; then
+            echo "Using tarball: $TARBALL"
+            tar xjf "$TARBALL"
+            rm -rf source/zynaddsubfx
+            mv zynaddsubfx-3.0.3 source/zynaddsubfx
+          else
+            git config --global url."https://".insteadOf git://
+            git clone --depth 1 --branch 3.0.3 https://github.com/zynaddsubfx/zynaddsubfx.git source/zynaddsubfx
+            cd source/zynaddsubfx && git submodule update --init --recursive && cd ../..
+          fi
+          cd source/zynaddsubfx
+          python3 - <<'PYEOF'
+          S = 'src/Synth/SUBnote.cpp'
+          s = open(S, 'r', encoding='utf-8').read()
+          s = s.replace(
+              'void SUBnote::releasekey()\n{\n    AmpEnvelope->releasekey();',
+              'void SUBnote::releasekey()\n{\n    if(AmpEnvelope)\n        AmpEnvelope->releasekey();'
+          )
+          s = s.replace(
+              'void SUBnote::entomb(void)\n{\n    AmpEnvelope->forceFinish();',
+              'void SUBnote::entomb(void)\n{\n    if(AmpEnvelope)\n        AmpEnvelope->forceFinish();'
+          )
+          open(S, 'w', encoding='utf-8').write(s)
+          print('SubSynth zero-harmonic crash fix applied')
+          PYEOF
+
+      - name: Apply ZYNNM XT Engine Features (4 Effects, Wavetables, Waveforms, .zwav)
+        run: |
+          set -e
+          cd source/zynaddsubfx
+
+          cat > src/zyn_paths.h <<'ZYN_EOF'
+          #pragma once
+          #include <string>
+          #include <stdlib.h>
+          #include <sys/stat.h>
+          #ifdef _WIN32
+          #include <direct.h>
+          #endif
+
+          static inline void zynnm_mkdir(const std::string &p)
+          {
+          #ifdef _WIN32
+              _mkdir(p.c_str());
+          #else
+              mkdir(p.c_str(), 0755);
+          #endif
+          }
+
+          static inline bool zynnm_dir_exists(const std::string &p)
+          {
+              struct stat st;
+              return stat(p.c_str(), &st) == 0 && (st.st_mode & S_IFDIR);
+          }
+
+          static inline void zynnm_set_home_from_path(const char *path)
+          {
+              if(!path || (getenv("ZYNNM_HOME") && *getenv("ZYNNM_HOME")))
+                  return;
+              const std::string s(path);
+              const size_t k = s.find_last_of("\\/");
+              if(k == std::string::npos)
+                  return;
+              const std::string e = "ZYNNM_HOME=" + s.substr(0, k);
+          #ifdef _WIN32
+              _putenv(e.c_str());
+          #else
+              setenv("ZYNNM_HOME", s.substr(0, k).c_str(), 1);
+          #endif
+          }
+
+          static inline std::string zynnm_pick_dir(const char *envname, const char *leaf)
+          {
+              const char *env = getenv(envname);
+              if(env && *env) {
+                  const std::string d = env;
+                  zynnm_mkdir(d);
+                  return d;
+              }
+          #ifdef _WIN32
+              const char sep = '\\';
+          #else
+              const char sep = '/';
+          #endif
+              const char *zhome = getenv("ZYNNM_HOME");
+              if(zhome && *zhome) {
+                  const std::string d = std::string(zhome) + sep + leaf;
+                  if(!zynnm_dir_exists(d))
+                      zynnm_mkdir(d);
+                  if(zynnm_dir_exists(d))
+                      return d;
+              }
+          #ifdef _WIN32
+              const char *home = getenv("USERPROFILE");
+          #else
+              const char *home = getenv("HOME");
+          #endif
+              std::string base = home ? home : ".";
+              base += sep;
+              base += "ZYNNM XT";
+              zynnm_mkdir(base);
+              const std::string d = base + sep + leaf;
+              zynnm_mkdir(d);
+              return d;
+          }
+
+          static inline std::string zynnm_wavetable_dir()
+          {
+              static std::string dir;
+              if(dir.empty())
+                  dir = zynnm_pick_dir("ZYNNM_WAVETABLES", "Wavetables");
+              return dir;
+          }
+
+          static inline std::string zynnm_waveform_dir()
+          {
+              static std::string dir;
+              if(dir.empty())
+                  dir = zynnm_pick_dir("ZYNNM_WAVEFORMS", "Waveforms");
+              return dir;
+          }
+
+          static inline bool zynnm_safe_name(const std::string &n)
+          {
+              if(n.empty() || n.size() > 90)
+                  return false;
+              if(n[0] == '/' || n[0] == '\\' || n.find("..") != std::string::npos
+                 || n.find(':') != std::string::npos || n.find('\\') != std::string::npos)
+                  return false;
+              return true;
+          }
+          ZYN_EOF
+
+          cat > src/Effects/Satana.h <<'ZYN_EOF'
+          /*
+            ZYNNM XT - Satana.h - saturation effect
+            Based on the LADSPA plugin "Satana" by Jean Zundel <jzu@free.fr> (2012), GNU GPL version 3 or later.
+            Adapted as an effect of ZynAddSubFX (GNU GPL version 2 or later).
+          */
+          #ifndef SATANA_H
+          #define SATANA_H
+
+          #include "Effect.h"
+          #include "SatanaCore.h"
+
+          namespace zyn {
+
+          /**Satana saturation effect*/
+          class Satana:public Effect
+          {
+              public:
+                  Satana(EffectParams pars);
+                  ~Satana() {}
+                  void out(const Stereo<float *> &smp);
+                  void setpreset(unsigned char npreset);
+                  void changepar(int npar, unsigned char value);
+                  unsigned char getpar(int npar) const;
+                  void cleanup(void);
+
+                  static rtosc::Ports ports;
+
+              private:
+                  //Parameters
+                  unsigned char Pvolume;    //Volume or D/W
+                  unsigned char Pcompress;  //how many times the sine is applied   (0..127 -> 0..10)
+                  unsigned char Pselect;    //selectivity of the filtering          (0..127 -> 0..10)
+                  unsigned char Pefficiency;//size of the filter, 5 to 25 taps     (0..127 -> 5..25)
+                  unsigned char Plevel;     //output level                          (0..127 -> 0..1)
+
+                  void setvolume(unsigned char _Pvolume);
+
+                  SatanaCore chl, chr;
+          };
+
+          }
+
+          #endif
+          ZYN_EOF
+
+          cat > src/Effects/Satana.cpp <<'ZYN_EOF'
+          /*
+            ZYNNM XT - Satana.cpp - saturation effect
+            Based on the LADSPA plugin "Satana" by Jean Zundel <jzu@free.fr> (2012), GNU GPL version 3 or later.
+            Adapted as an effect of ZynAddSubFX (GNU GPL version 2 or later).
+          */
+
+          #include "Satana.h"
+          #include <cmath>
+          #include <rtosc/ports.h>
+          #include <rtosc/port-sugar.h>
+
+          namespace zyn {
+
+          #define rObject Satana
+          #define rBegin [](const char *msg, rtosc::RtData &d) {
+          #define rEnd }
+
+          rtosc::Ports Satana::ports = {
+              {"preset::i", rProp(parameter)
+                            rOptions(Warm, Crunch, Fire, Subtle)
+                            rDoc("Instrument Presets"), 0,
+                            rBegin;
+                            rObject *o = (rObject*)d.obj;
+                            if(rtosc_narguments(msg))
+                                o->setpreset(rtosc_argument(msg, 0).i);
+                            else
+                                d.reply(d.loc, "i", o->Ppreset);
+                            rEnd},
+              rEffParVol(rDefault(127)),
+              rEffParPan(),
+              rEffPar(Pcompress,   2, rShort("comp"), rLinear(0, 127), rDefault(13),
+                      "Compression (how many times the sine is applied)"),
+              rEffPar(Pselect,     3, rShort("sel"),  rLinear(0, 127), rDefault(64),
+                      "Selectivity (all harmonics ... only a few)"),
+              rEffPar(Pefficiency, 4, rShort("eff"),  rLinear(0, 127), rDefault(64),
+                      "Efficiency (size of the filter: 5 to 25 taps)"),
+              rEffPar(Plevel,      5, rShort("level"), rLinear(0, 127), rDefault(110),
+                      "Output level"),
+          };
+          #undef rBegin
+          #undef rEnd
+          #undef rObject
+
+          Satana::Satana(EffectParams pars)
+              :Effect(pars),
+                Pvolume(127),
+                Pcompress(13),
+                Pselect(64),
+                Pefficiency(64),
+                Plevel(110)
+          {
+              setpreset(Ppreset);
+              cleanup();
+          }
+
+          //Cleanup the effect
+          void Satana::cleanup(void)
+          {
+              chl.clear();
+              chr.clear();
+          }
+
+          //Effect output
+          void Satana::out(const Stereo<float *> &smp)
+          {
+              const int   compr = (Pcompress * 10 + 63) / 127;                 // 0..10
+              const float selec = Pselect * 10.0f / 127.0f;                    // 0..10
+              const int   effic = (Pefficiency * 10 + 63) / 127;               // 0..10 (5, 7 ... 25 taps)
+              const float gain  = Plevel / 127.0f;                             // 0..1
+
+              for(int i = 0; i < buffersize; ++i) {
+                  efxoutl[i] = chl.process(smp.l[i] * pangainL * 1.4142136f, compr, selec, effic, gain);
+                  efxoutr[i] = chr.process(smp.r[i] * pangainR * 1.4142136f, compr, selec, effic, gain);
+              }
+          }
+
+          //Parameter control
+          void Satana::setvolume(unsigned char _Pvolume)
+          {
+              Pvolume = _Pvolume;
+
+              if(insertion == 0) {
+                  outvolume = powf(0.01f, (1.0f - Pvolume / 127.0f)) * 4.0f;
+                  volume    = 1.0f;
+              }
+              else
+                  volume = outvolume = Pvolume / 127.0f;
+              if(Pvolume == 0)
+                  cleanup();
+          }
+
+          void Satana::setpreset(unsigned char npreset)
+          {
+              const int     PRESET_SIZE = 6;
+              const int     NUM_PRESETS = 4;
+              unsigned char presets[NUM_PRESETS][PRESET_SIZE] = {
+                  //Warm
+                  {127, 64, 13, 64, 64, 110},
+                  //Crunch
+                  {127, 64, 38, 51, 76, 100},
+                  //Fire
+                  {127, 64, 89, 38, 102, 90},
+                  //Subtle
+                  {64,  64, 6,  64, 38, 127}
+              };
+
+              if(npreset >= NUM_PRESETS)
+                  npreset = NUM_PRESETS - 1;
+              for(int n = 0; n < PRESET_SIZE; ++n)
+                  changepar(n, presets[npreset][n]);
+              if(!insertion) //lower the volume if this is system effect
+                  changepar(0, (int) (presets[npreset][0] / 1.5f));
+              Ppreset = npreset;
+              cleanup();
+          }
+
+          void Satana::changepar(int npar, unsigned char value)
+          {
+              switch(npar) {
+                  case 0:
+                      setvolume(value);
+                      break;
+                  case 1:
+                      setpanning(value);
+                      break;
+                  case 2:
+                      Pcompress = value;
+                      break;
+                  case 3:
+                      Pselect = value;
+                      break;
+                  case 4:
+                      Pefficiency = value;
+                      break;
+                  case 5:
+                      Plevel = value;
+                      break;
+              }
+          }
+
+          unsigned char Satana::getpar(int npar) const
+          {
+              switch(npar) {
+                  case 0:  return Pvolume;
+                  case 1:  return Ppanning;
+                  case 2:  return Pcompress;
+                  case 3:  return Pselect;
+                  case 4:  return Pefficiency;
+                  case 5:  return Plevel;
+                  default: return 0; //in case of bogus parameter number
+              }
+          }
+
+          }
+          ZYN_EOF
+
+          cat > src/Effects/SatanaCore.h <<'ZYN_EOF'
+          #pragma once
+          // ZYNNM XT - Satana saturation, the signal path.
+          // Based on the LADSPA plugin "Satana" by Jean Zundel <jzu@free.fr> (2012), GNU GPL version 3 or later.
+          // The original works on whole buffers; here every sample is handled as it arrives (a few samples of delay)
+          // so it works with the small blocks of the synth.
+          #include <cmath>
+
+          namespace zyn {
+
+          struct SatanaCore
+          {
+              enum { HLF = 12, LEN = 25, MASK = 31 };   // 25 filter taps, history of 32 samples
+
+              float    hist[32];
+              unsigned w;
+
+              SatanaCore() { clear(); }
+
+              void clear()
+              {
+                  for(int i = 0; i < 32; ++i)
+                      hist[i] = 0.0f;
+                  w = 0;
+              }
+
+              // compr 0..10 (how many times the sine is applied), selec 0..10 (how selective the filtering is),
+              // effic 0..10 (a row of the filter table: 5 to 25 taps), gain 0..1
+              inline float process(float x, int compr, float selec, int effic, float gain)
+              {
+                  static const float matrix[11][25] = {
+          #include "SatanaMatrix.inc"
+                  };
+                  const float halfpi = 1.57079632679489661923f;
+                  const float clip   = (float)compr / 5.0f;
+
+                  // clipping: the positive half is rounded, the negative half is cut (like a triode), then the compression
+                  float v = x;
+                  if(v > 0.0f)
                       v = sinf(sinf(v * halfpi) * halfpi) / (1.0f + clip) * clip + v * (1.0f - clip);
                   else if(v < -(1.0f - clip / 2.0f))
                       v = -(1.0f - clip / 2.0f);
@@ -2426,10 +3476,12 @@ jobs:
           print("Created VeSTige-based VST2.x headers for JUCE 6.0.8")
           VST2EOF
 
+          MINGW_WIN=$(cygpath -m /mingw32)
           ZYN_CORE_LIB=$(find work/build-zyn-core -name "libzynaddsubfx_core.a" | head -n 1)
           RTOSC_LIB=$(find work/build-zyn-core -name "librtosc.a" | head -n 1)
           RTOSC_CPP_LIB=$(find work/build-zyn-core -name "librtosc-cpp.a" | head -n 1)
           [ -n "$ZYN_CORE_LIB" ] && [ -n "$RTOSC_LIB" ] && [ -n "$RTOSC_CPP_LIB" ]
+          ls -la "${MINGW_WIN}/lib/libfftw3.a" "${MINGW_WIN}/lib/libmxml.a" "${MINGW_WIN}/lib/liblo.a" "${MINGW_WIN}/lib/libz.a"
 
           cat > source/zynnm-juce/CMakeLists.txt <<CMAKE_EOF
           cmake_minimum_required(VERSION 3.16)
@@ -2464,25 +3516,28 @@ jobs:
               JUCE_USE_CURL=0
               JUCE_DISPLAY_SPLASH_SCREEN=0
               JUCE_REPORT_APP_USAGE=0
+              JUCE_USE_WINDOWS_MEDIA_FORMAT=0
               JUCE_VST3_CAN_REPLACE_VST2=0)
 
           target_include_directories(ZYNNM_XT PRIVATE
               "\${CMAKE_CURRENT_SOURCE_DIR}/../zynaddsubfx/src"
               "\${CMAKE_CURRENT_SOURCE_DIR}/../zynaddsubfx/rtosc/include"
               "\${CMAKE_CURRENT_SOURCE_DIR}/../../work/build-zyn-core/src"
-              "/mingw32/include")
+              "${MINGW_WIN}/include")
 
           target_link_libraries(ZYNNM_XT PRIVATE
               juce::juce_audio_utils
               juce::juce_audio_processors
               juce::juce_gui_extra
+              -Wl,--start-group
               "\${CMAKE_CURRENT_SOURCE_DIR}/../../${ZYN_CORE_LIB}"
               "\${CMAKE_CURRENT_SOURCE_DIR}/../../${RTOSC_CPP_LIB}"
               "\${CMAKE_CURRENT_SOURCE_DIR}/../../${RTOSC_LIB}"
-              "/mingw32/lib/libfftw3.a"
-              "/mingw32/lib/libmxml.a"
-              "/mingw32/lib/liblo.a"
-              "/mingw32/lib/libz.a"
+              "${MINGW_WIN}/lib/libfftw3.a"
+              "${MINGW_WIN}/lib/libmxml.a"
+              "${MINGW_WIN}/lib/liblo.a"
+              "${MINGW_WIN}/lib/libz.a"
+              -Wl,--end-group
               ws2_32 iphlpapi winmm ole32 uuid shlwapi gdi32 user32 advapi32)
           CMAKE_EOF
 
@@ -2580,6 +3635,13 @@ jobs:
               void waveStart() {}
               void waveStop() {}
           }
+          }
+
+          // The core library has no FLTK GUI; MiddleWare still references these GUI hooks. They do nothing here.
+          namespace GUI {
+              void  raiseUi(void*, const char*) {}
+              void  raiseUi(void*, const char*, const char*, ...) {}
+              void* genOscInterface(zyn::MiddleWare*) { return nullptr; }
           }
 
           ZynJuceProcessor::ZynJuceProcessor()
@@ -2780,7 +3842,7 @@ jobs:
               char* data = nullptr;
               int sz = master->getalldata(&data);
               if (data && sz > 0) {
-                  destData.replaceAll(data, (size_t)sz);
+                  destData.replaceWith(data, (size_t)sz);
                   std::free(data);
               }
           }

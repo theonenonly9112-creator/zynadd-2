@@ -1,4 +1,5 @@
-name:  6.0.8 port of build-win32-stable.yml for Windows 7 Ultimate 32-bit (Intel Core 2 Duo E7200, SSE4.1, NO AVX).
+ name: Build Windows 32-bit (ZYNNM XT JUCE 6.0.8 - Standalone & VST3 - no VST2)
+# JUCE 6.0.8 port of build-win32-stable.yml for Windows 7 Ultimate 32-bit (Intel Core 2 Duo E7200, SSE4.1, NO AVX).
 # Keeps the exact ZYNNM XT engine features:
 #   - 4 new effects: Satana (#9), ZynComp (#10), StereoWide (#11), ZynMultiComp (#12)
 #   - Wavetables: Serum .wav wavetable loader, 8 new base waveforms + Table + Abstract pulse
@@ -2114,7 +2115,7 @@ jobs:
           echo "=== Built static libraries ==="
           find . -name "libzynaddsubfx_core.a" -o -name "librtosc*.a"
 
-      - name: Generate ZYNNM XT JUCE 6.0.8 Project (Standalone, VST3 & VST2)
+      - name: Generate ZYNNM XT JUCE 6.0.8 Project (Standalone & VST3 - no VST2)
         run: |
           set -e
           mkdir -p source/zynnm-juce/Source
@@ -2440,7 +2441,7 @@ jobs:
           set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
           add_subdirectory("\${CMAKE_CURRENT_SOURCE_DIR}/../../work/JUCE-6.0.8" JUCE)
-          juce_set_vst2_sdk_path("\${CMAKE_CURRENT_SOURCE_DIR}/vst2_sdk")
+          # VST2 removed: the home-made VST2 headers cannot compile JUCE's VST2 wrapper (needs the real Steinberg SDK)
 
           juce_add_plugin(ZYNNM_XT
               COMPANY_NAME "ZYNNM"
@@ -2452,7 +2453,7 @@ jobs:
               COPY_PLUGIN_AFTER_BUILD FALSE
               PLUGIN_MANUFACTURER_CODE Zynm
               PLUGIN_CODE Znxt
-              FORMATS Standalone VST3 VST
+              FORMATS Standalone VST3
               PRODUCT_NAME "ZYNNM XT")
 
           target_sources(ZYNNM_XT PRIVATE
@@ -3265,19 +3266,29 @@ jobs:
           CPP_EOF
 
 
-      - name: Build 32-bit ZYNNM XT JUCE 6.0.8 (Standalone, VST3 & VST2)
+      - name: Build 32-bit ZYNNM XT JUCE 6.0.8 (Standalone & VST3 - no VST2)
         run: |
           set -e
           mkdir -p work/build-zynnm-juce
           cmake -S source/zynnm-juce -B work/build-zynnm-juce -G Ninja \
             -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
             -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_C_FLAGS="${CORE2_FLAGS} -include stdint.h -Wno-macro-redefined" \
-            -DCMAKE_CXX_FLAGS="${CORE2_FLAGS} -include cstdint -include utility -Wno-macro-redefined -Wno-deprecated-declarations" \
+            -DCMAKE_C_FLAGS="${CORE2_FLAGS} -include stdint.h" \
+            -DCMAKE_CXX_FLAGS="${CORE2_FLAGS} -include cstdint -include utility -Wno-deprecated-declarations" \
             -DCMAKE_EXE_LINKER_FLAGS="${STATIC_LDFLAGS}" \
             -DCMAKE_SHARED_LINKER_FLAGS="${STATIC_LDFLAGS}" \
             -DCMAKE_MODULE_LINKER_FLAGS="${STATIC_LDFLAGS}"
-          cmake --build work/build-zynnm-juce -j4
+          set +e
+          cmake --build work/build-zynnm-juce -j4 -- -k 0 > build-juce.log 2>&1
+          RC=$?
+          set -e
+          if [ "$RC" -ne 0 ]; then
+            echo "================ REAL ERRORS (summary) ================"
+            grep -n -E "error:|undefined reference|cannot find|No such file|FAILED:|fatal" build-juce.log | grep -v -i "warning" | head -n 40 || true
+            echo "================ last 40 lines of the log ================"
+            tail -n 40 build-juce.log
+            exit "$RC"
+          fi
 
       - name: Collect files & Verify 32-bit PE32 (Intel 80386)
         run: |

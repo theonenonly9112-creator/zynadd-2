@@ -1,4 +1,4 @@
- name: Build Windows 32-bit (ZYNNM XT JUCE 6.0.8 - Standalone & VST3 - no VST2)
+name: Build Windows 32-bit (ZYNNM XT JUCE 6.0.8 - Standalone & VST3 - no VST2)
 # JUCE 6.0.8 port of build-win32-stable.yml for Windows 7 Ultimate 32-bit (Intel Core 2 Duo E7200, SSE4.1, NO AVX).
 # Keeps the exact ZYNNM XT engine features:
 #   - 4 new effects: Satana (#9), ZynComp (#10), StereoWide (#11), ZynMultiComp (#12)

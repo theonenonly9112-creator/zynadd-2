@@ -1,0 +1,611 @@
+name: ZYNNM XT JUCE J0 (Windows 32-bit)
+
+# J0 = foundation test.  Engine (no screen) + JUCE 6.0.8 in one program.
+# Opens a JUCE window with a small keyboard and plays the ZynAddSubFX sound engine.
+# Needs zynaddsubfx-3.0.3-bluegreen-theme.tar.bz2 in the repository root (same file as stage 23).
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW32
+          update: true
+          suppress-deprecation-warnings: msystem-mingw32
+          install: >-
+            base-devel
+            git
+            curl
+            tar
+            bzip2
+            zip
+            python
+            mingw-w64-i686-toolchain
+            mingw-w64-i686-cmake
+            mingw-w64-i686-ninja
+            mingw-w64-i686-zlib
+            mingw-w64-i686-pkgconf
+      - name: Build fftw
+        run: |
+          mkdir -p $HOME/deps && cd $HOME/deps
+          curl -fLO https://www.fftw.org/fftw-3.3.10.tar.gz
+          tar xzf fftw-3.3.10.tar.gz && cd fftw-3.3.10
+          ./configure --prefix=/mingw32 --enable-shared --enable-static --with-our-malloc --disable-fortran
+          make -j4 && make install
+      - name: Build mxml
+        run: |
+          cd $HOME/deps
+          curl -fLO https://github.com/michaelrsweet/mxml/releases/download/v2.12/mxml-2.12.tar.gz
+          tar xzf mxml-2.12.tar.gz && cd mxml-2.12
+          CFLAGS="-include io.h -Wno-error=implicit-function-declaration" ./configure --prefix=/mingw32 --disable-shared
+          make libmxml.a
+          cp mxml.h /mingw32/include/
+          cp libmxml.a /mingw32/lib/
+          mkdir -p /mingw32/lib/pkgconfig
+          cat > /mingw32/lib/pkgconfig/mxml.pc <<PCEOF
+          prefix=/mingw32
+          libdir=\${prefix}/lib
+          includedir=\${prefix}/include
+          Name: mxml
+          Description: Mini-XML library
+          Version: 2.12
+          Libs: -L\${libdir} -lmxml
+          Cflags: -I\${includedir}
+          PCEOF
+      - name: Build liblo
+        env:
+          CFLAGS: -O2 -Wno-error=implicit-function-declaration -Wno-error=int-conversion
+        run: |
+          cd $HOME/deps
+          curl -fLO https://github.com/radarsat1/liblo/releases/download/0.32/liblo-0.32.tar.gz
+          tar xzf liblo-0.32.tar.gz && cd liblo-0.32
+          ./configure --prefix=/mingw32 --enable-shared --enable-static --disable-tests --disable-examples --disable-tools
+          make -j4 && make install
+      - name: Get JUCE 6.0.8
+        run: |
+          git clone --depth 1 --branch 6.0.8 https://github.com/juce-framework/JUCE.git $HOME/JUCE
+          ls $HOME/JUCE | head -20
+      - name: Unpack engine source and remove its network port
+        run: |
+          tar xjf zynaddsubfx-3.0.3-bluegreen-theme.tar.bz2
+          cat > patch_mw.py <<'PATCHEOF'
+          import sys
+          p = sys.argv[1]
+          s = open(p, encoding='utf-8').read()
+          old = """    if(preferrred_port != -1)
+                  server = lo_server_new_with_proto(to_s(preferrred_port).c_str(),
+                                                    LO_UDP, liblo_error_cb);
+              else
+                  server = lo_server_new_with_proto(NULL, LO_UDP, liblo_error_cb);
+          """
+          new = """    (void)preferrred_port;
+              server = NULL; /* ZYNNM XT: no UDP port is opened, so no firewall prompt */
+          """
+          if old not in s:
+              print("PATCH DID NOT APPLY: MiddleWare.cpp server block not found"); sys.exit(1)
+          open(p, 'w', encoding='utf-8').write(s.replace(old, new, 1))
+          print("patched", p)
+          PATCHEOF
+          python3 patch_mw.py zynaddsubfx-3.0.3/src/Misc/MiddleWare.cpp
+      - name: Build the sound engine (no screen)
+        run: |
+          cd zynaddsubfx-3.0.3
+          mkdir build-engine && cd build-engine
+          cmake .. -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+            -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
+            -DCMAKE_CXX_FLAGS="-include cstdint -fno-omit-frame-pointer -mstackrealign -D_WIN32_WINNT=0x0601 -DWINVER=0x0601" \
+            -DCMAKE_C_FLAGS="-fno-omit-frame-pointer -mstackrealign -D_WIN32_WINNT=0x0601 -DWINVER=0x0601" \
+            -DGuiModule=off -DCompileTests=OFF -DPaEnable=OFF \
+            -DJackEnable=OFF -DAlsaEnable=OFF -DOssEnable=OFF > ../../engine-cmake.log 2>&1 || (tail -n 40 ../../engine-cmake.log; exit 1)
+          set +e
+          ninja -k 0 zynaddsubfx_core zynaddsubfx_nio zynaddsubfx_gui_bridge > ../../engine-build.log 2>&1
+          STATUS=$?
+          echo "================ ENGINE ERROR SUMMARY ================"
+          grep -n -E "error:|FAILED:|undefined reference|fatal error" ../../engine-build.log | head -40
+          echo "================ LAST 15 LINES ================"
+          tail -n 15 ../../engine-build.log
+          echo "ninja exit code: $STATUS"
+          exit $STATUS
+      - name: Write the J0 program
+        run: |
+          mkdir -p juce-j0
+          cd juce-j0
+          cat > ZynEngine.h <<'ZYNH_EOF'
+          // ZynEngine.h - a tiny wrapper around the ZynAddSubFX sound engine.
+          // It includes NO engine headers, so JUCE code can use it without name clashes.
+          #pragma once
+
+          class ZynEngine
+          {
+          public:
+              ZynEngine (int sampleRate, int bufferSize);
+              ~ZynEngine();
+
+              // Make n samples of stereo sound.
+              void render (float* left, float* right, int numSamples);
+
+              // Send one raw MIDI message (status byte + data bytes).
+              void midi (const unsigned char* data, int numBytes);
+
+          private:
+              struct Impl;
+              Impl* impl;
+
+              ZynEngine (const ZynEngine&) = delete;
+              ZynEngine& operator= (const ZynEngine&) = delete;
+          };
+          ZYNH_EOF
+          cat > ZynEngine.cpp <<'ZYNCPP_EOF'
+          // ZynEngine.cpp - starts the ZynAddSubFX engine inside our own program.
+          // Pattern copied from src/Plugin/ZynAddSubFX/ZynAddSubFX.cpp (the DPF plugin).
+          #include "ZynEngine.h"
+
+          #include "Misc/Master.h"
+          #include "Misc/MiddleWare.h"
+          #include "Misc/Config.h"
+          #include "Misc/Util.h"
+          #include "globals.h"
+
+          #include <atomic>
+          #include <chrono>
+          #include <cstring>
+          #include <ctime>
+          #include <thread>
+          #include <utility>
+
+          struct ZynEngine::Impl
+          {
+              zyn::Config               config;
+              zyn::SYNTH_T              synth;
+              zyn::MiddleWare*          middleware = nullptr;
+              std::atomic<zyn::Master*> master { nullptr };
+              std::atomic<bool>         running { false };
+              std::thread               worker;
+              unsigned                  sampleRate = 44100;
+
+              // The middleware may replace the Master (for example when a file is loaded).
+              static void masterChanged (void* self, zyn::Master* m)
+              {
+                  static_cast<Impl*> (self)->master.store (m);
+                  m->setMasterChangedCallback (masterChanged, self);
+              }
+          };
+
+          ZynEngine::ZynEngine (int sampleRate, int bufferSize)
+              : impl (new Impl)
+          {
+              impl->sampleRate        = (unsigned) sampleRate;
+              impl->synth.samplerate  = (unsigned) sampleRate;
+              impl->synth.buffersize  = bufferSize;
+              impl->synth.alias();
+
+              zyn::sprng ((zyn::prng_t) std::time (nullptr));
+
+              // No UDP port is opened (patched out of MiddleWare.cpp), so no firewall prompt.
+              impl->middleware = new zyn::MiddleWare (std::move (impl->synth), &impl->config);
+              Impl::masterChanged (impl, impl->middleware->spawnMaster());
+
+              impl->running = true;
+              impl->worker  = std::thread ([this]
+              {
+                  while (impl->running)
+                  {
+                      try { impl->middleware->tick(); } catch (...) {}
+                      std::this_thread::sleep_for (std::chrono::milliseconds (1));
+                  }
+              });
+          }
+
+          ZynEngine::~ZynEngine()
+          {
+              impl->running = false;
+              if (impl->worker.joinable())
+                  impl->worker.join();
+
+              impl->master.store (nullptr);
+              delete impl->middleware;
+              delete impl;
+          }
+
+          void ZynEngine::render (float* left, float* right, int numSamples)
+          {
+              zyn::Master* m = impl->master.load();
+
+              if (m == nullptr)
+              {
+                  std::memset (left,  0, sizeof (float) * (size_t) numSamples);
+                  std::memset (right, 0, sizeof (float) * (size_t) numSamples);
+                  return;
+              }
+
+              m->GetAudioOutSamples ((size_t) numSamples, impl->sampleRate, left, right);
+          }
+
+          void ZynEngine::midi (const unsigned char* d, int size)
+          {
+              zyn::Master* m = impl->master.load();
+              if (m == nullptr || size < 1 || d[0] < 0x80 || d[0] >= 0xF0)
+                  return;
+
+              const unsigned status  = d[0] & 0xF0;
+              const char     channel = (char) (d[0] & 0x0F);
+              const int      d1      = size > 1 ? d[1] : 0;
+              const int      d2      = size > 2 ? d[2] : 0;
+
+              switch (status)
+              {
+                  case 0x80: m->noteOff (channel, (char) d1); break;
+                  case 0x90: m->noteOn  (channel, (char) d1, (char) d2); break;
+                  case 0xA0: m->polyphonicAftertouch (channel, (char) d1, (char) d2); break;
+                  case 0xB0: m->setController (channel, d1, d2); break;
+                  case 0xC0:
+                      for (int i = 0; i < NUM_MIDI_PARTS; ++i)
+                          if (m->part[i]->Prcvchn == channel)
+                              impl->middleware->pendingSetProgram (i, d1);
+                      break;
+                  case 0xE0: m->setController (channel, zyn::C_pitchwheel, ((d2 << 7) | d1) - 8192); break;
+                  default: break;
+              }
+          }
+          ZYNCPP_EOF
+          cat > Main.cpp <<'MAIN_EOF'
+          // Main.cpp - ZYNNM XT JUCE J0: an empty JUCE window that runs the ZynAddSubFX engine.
+          // Goal of J0: prove JUCE 6.0.8 + the engine build together (32-bit MinGW) and make sound.
+          #include <JuceHeader.h>
+          #include <vector>
+          #include "ZynEngine.h"
+
+          //==============================================================================
+          // A very small piano keyboard (mouse + computer keys A W S E D F T G Y H U J K)
+          class MiniKeyboard : public juce::Component
+          {
+          public:
+              explicit MiniKeyboard (juce::MidiKeyboardState& s) : state (s)
+              {
+                  setWantsKeyboardFocus (true);
+              }
+
+              void paint (juce::Graphics& g) override
+              {
+                  g.fillAll (juce::Colour (0xff10141c));
+                  const float ww = whiteWidth();
+                  const float h  = (float) getHeight();
+
+                  for (int i = 0; i < numWhite; ++i)
+                  {
+                      const int note = whiteNote (i);
+                      g.setColour (state.isNoteOn (1, note) ? juce::Colour (0xff1fd18a) : juce::Colours::white);
+                      g.fillRect (i * ww + 1.0f, 0.0f, ww - 2.0f, h);
+                  }
+
+                  for (int i = 0; i < numWhite; ++i)
+                  {
+                      const int pc = whiteNote (i) % 12;
+                      if (pc == 0 || pc == 2 || pc == 5 || pc == 7 || pc == 9)   // C D F G A have a black key after them
+                      {
+                          const int note = whiteNote (i) + 1;
+                          g.setColour (state.isNoteOn (1, note) ? juce::Colour (0xff1fd18a) : juce::Colours::black);
+                          g.fillRect ((i + 1) * ww - ww * 0.3f, 0.0f, ww * 0.6f, h * 0.62f);
+                      }
+                  }
+              }
+
+              void mouseDown (const juce::MouseEvent& e) override
+              {
+                  grabKeyboardFocus();
+                  pressed = noteAt (e.position);
+                  if (pressed >= 0) state.noteOn (1, pressed, 0.8f);
+                  repaint();
+              }
+
+              void mouseUp (const juce::MouseEvent&) override
+              {
+                  if (pressed >= 0) state.noteOff (1, pressed, 0.0f);
+                  pressed = -1;
+                  repaint();
+              }
+
+              bool keyStateChanged (bool) override
+              {
+                  static const char keys[] = "awsedftgyhujk";
+                  bool changed = false;
+
+                  for (int i = 0; i < 13; ++i)
+                  {
+                      const bool down = juce::KeyPress::isKeyCurrentlyDown ((int) keys[i]);
+
+                      if (down && ! held[i])       { held[i] = true;  state.noteOn  (1, 60 + i, 0.8f); changed = true; }
+                      else if (! down && held[i])  { held[i] = false; state.noteOff (1, 60 + i, 0.0f); changed = true; }
+                  }
+
+                  if (changed) repaint();
+                  return changed;
+              }
+
+              bool keyPressed (const juce::KeyPress&) override { return false; }
+
+          private:
+              static constexpr int numWhite = 28;                    // C3 .. B6
+              juce::MidiKeyboardState& state;
+              int  pressed = -1;
+              bool held[13] = {};
+
+              float whiteWidth() const { return (float) getWidth() / (float) numWhite; }
+
+              static int whiteNote (int index)
+              {
+                  static const int offsets[7] = { 0, 2, 4, 5, 7, 9, 11 };
+                  return 48 + (index / 7) * 12 + offsets[index % 7];
+              }
+
+              int noteAt (juce::Point<float> p) const
+              {
+                  const float ww = whiteWidth();
+                  const int   wi = juce::jlimit (0, numWhite - 1, (int) (p.x / ww));
+
+                  // black keys sit on top of the upper 62% of the keyboard
+                  if (p.y < (float) getHeight() * 0.62f)
+                  {
+                      for (int i = 0; i < numWhite; ++i)
+                      {
+                          const int pc = whiteNote (i) % 12;
+                          if (pc == 0 || pc == 2 || pc == 5 || pc == 7 || pc == 9)
+                          {
+                              const float x0 = (i + 1) * ww - ww * 0.3f;
+                              if (p.x >= x0 && p.x < x0 + ww * 0.6f)
+                                  return whiteNote (i) + 1;
+                          }
+                      }
+                  }
+                  return whiteNote (wi);
+              }
+          };
+
+          //==============================================================================
+          class MainComponent : public juce::Component,
+                                public juce::AudioIODeviceCallback
+          {
+          public:
+              MainComponent() : keyboard (keyState)
+              {
+                  addAndMakeVisible (status);
+                  addAndMakeVisible (keyboard);
+                  status.setJustificationType (juce::Justification::centred);
+                  status.setColour (juce::Label::textColourId, juce::Colour (0xff1fd18a));
+                  setSize (900, 300);
+
+                  const juce::String err = deviceManager.initialiseWithDefaultDevices (0, 2);
+
+                  double sampleRate = 44100.0;
+                  if (auto* dev = deviceManager.getCurrentAudioDevice())
+                      sampleRate = dev->getCurrentSampleRate();
+
+                  engine.reset (new ZynEngine ((int) sampleRate, 128));
+                  collector.reset (sampleRate);
+                  keyState.addListener (&collector);
+
+                  for (auto& d : juce::MidiInput::getAvailableDevices())
+                      deviceManager.setMidiInputDeviceEnabled (d.identifier, true);
+
+                  deviceManager.addMidiInputDeviceCallback ({}, &collector);
+                  deviceManager.addAudioCallback (this);
+
+                  status.setText ("ZYNNM XT JUCE J0  -  engine running at " + juce::String (sampleRate)
+                                  + " Hz.  Click the keys or press A W S E D F T G Y H U J K."
+                                  + (err.isNotEmpty() ? "  Audio problem: " + err : juce::String()),
+                                  juce::dontSendNotification);
+              }
+
+              ~MainComponent() override
+              {
+                  deviceManager.removeAudioCallback (this);
+                  deviceManager.removeMidiInputDeviceCallback ({}, &collector);
+                  keyState.removeListener (&collector);
+                  engine.reset();
+              }
+
+              void resized() override
+              {
+                  auto r = getLocalBounds();
+                  status.setBounds (r.removeFromTop (60));
+                  keyboard.setBounds (r.reduced (8));
+              }
+
+              void paint (juce::Graphics& g) override { g.fillAll (juce::Colour (0xff0b1020)); }
+
+              // ---- audio ----
+              void audioDeviceAboutToStart (juce::AudioIODevice* device) override
+              {
+                  collector.reset (device->getCurrentSampleRate());
+              }
+
+              void audioDeviceStopped() override {}
+
+              void audioDeviceIOCallback (const float**, int, float** out, int numOut, int numSamples) override
+              {
+                  for (int c = 0; c < numOut; ++c)
+                      juce::FloatVectorOperations::clear (out[c], numSamples);
+
+                  if (! engine || numOut < 1)
+                      return;
+
+                  if ((int) scratch.size() < numSamples) scratch.resize ((size_t) numSamples);
+
+                  float* l = out[0];
+                  float* r = numOut > 1 ? out[1] : scratch.data();
+
+                  juce::MidiBuffer midi;
+                  collector.removeNextBlockOfMessages (midi, numSamples);
+
+                  int pos = 0;
+                  for (const auto metadata : midi)
+                  {
+                      const int t = juce::jlimit (0, numSamples, metadata.samplePosition);
+                      if (t > pos)
+                      {
+                          engine->render (l + pos, r + pos, t - pos);
+                          pos = t;
+                      }
+                      engine->midi (metadata.data, metadata.numBytes);
+                  }
+
+                  if (numSamples > pos)
+                      engine->render (l + pos, r + pos, numSamples - pos);
+              }
+
+          private:
+              juce::AudioDeviceManager     deviceManager;
+              juce::MidiKeyboardState      keyState;
+              juce::MidiMessageCollector   collector;
+              juce::Label                  status;
+              MiniKeyboard                 keyboard;
+              std::unique_ptr<ZynEngine>   engine;
+              std::vector<float>           scratch;
+          };
+
+          //==============================================================================
+          class ZynApp : public juce::JUCEApplication
+          {
+          public:
+              const juce::String getApplicationName() override    { return "ZYNNM XT JUCE J0"; }
+              const juce::String getApplicationVersion() override { return "0.0.1"; }
+
+              void initialise (const juce::String&) override      { window.reset (new MainWindow (getApplicationName())); }
+              void shutdown() override                            { window = nullptr; }
+              void systemRequestedQuit() override                 { quit(); }
+
+              class MainWindow : public juce::DocumentWindow
+              {
+              public:
+                  explicit MainWindow (juce::String name)
+                      : DocumentWindow (name, juce::Colour (0xff0b1020), DocumentWindow::allButtons)
+                  {
+                      setUsingNativeTitleBar (true);
+                      setContentOwned (new MainComponent(), true);
+                      centreWithSize (getWidth(), getHeight());
+                      setVisible (true);
+                  }
+
+                  void closeButtonPressed() override { juce::JUCEApplication::getInstance()->systemRequestedQuit(); }
+              };
+
+          private:
+              std::unique_ptr<MainWindow> window;
+          };
+
+          START_JUCE_APPLICATION (ZynApp)
+          MAIN_EOF
+          cat > CMakeLists.txt <<'CMAKE_EOF'
+          cmake_minimum_required(VERSION 3.15)
+          project(ZynJuceJ0 VERSION 0.0.1 LANGUAGES C CXX)
+
+          set(CMAKE_CXX_STANDARD 14)
+          set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+          # passed in by the workflow:
+          #   JUCE_DIR   folder with JUCE 6.0.8
+          #   ZYN_ROOT   folder zynaddsubfx-3.0.3
+          #   ZYN_BUILD  engine build folder
+          #   ZYN_LIBS   list of engine static libraries (.a)
+          #   ZYN_DEFS   compile definitions copied from the engine build
+          #   MINGW_PREFIX  e.g. C:/msys64/mingw32
+          add_subdirectory("${JUCE_DIR}" juce)
+
+          juce_add_gui_app(ZynJuceJ0
+              PRODUCT_NAME "ZYNNM XT JUCE J0"
+              COMPANY_NAME "ZYNNM")
+
+          juce_generate_juce_header(ZynJuceJ0)
+
+          target_sources(ZynJuceJ0 PRIVATE Main.cpp ZynEngine.cpp)
+
+          # engine headers are only visible to ZynEngine.cpp
+          set_source_files_properties(ZynEngine.cpp PROPERTIES
+              COMPILE_DEFINITIONS "${ZYN_DEFS}")
+          set_property(SOURCE ZynEngine.cpp APPEND PROPERTY INCLUDE_DIRECTORIES
+              "${ZYN_ROOT}/src" "${ZYN_BUILD}/src" "${ZYN_ROOT}/rtosc/include")
+
+          target_compile_definitions(ZynJuceJ0 PRIVATE
+              JUCE_WEB_BROWSER=0
+              JUCE_USE_CURL=0
+              JUCE_USE_DIRECTWRITE=0
+              JUCE_USE_WINRT_MIDI=0
+              JUCE_ASIO=0
+              JUCE_STRICT_REFCOUNTEDPOINTER=1)
+
+          target_link_libraries(ZynJuceJ0 PRIVATE
+              juce::juce_gui_basics
+              juce::juce_audio_devices
+              -Wl,--start-group ${ZYN_LIBS} -Wl,--end-group
+              ${MINGW_PREFIX}/lib/libfftw3.a
+              ${MINGW_PREFIX}/lib/libmxml.a
+              ${MINGW_PREFIX}/lib/liblo.a
+              ${MINGW_PREFIX}/lib/libz.a
+              ws2_32 iphlpapi winmm ole32 oleaut32 uuid setupapi shlwapi version imm32
+              comdlg32 gdi32 wininet rpcrt4 comctl32 user32 shell32 advapi32 kernel32
+              psapi dbghelp winpthread)
+
+          target_link_options(ZynJuceJ0 PRIVATE -static -static-libgcc -static-libstdc++ -mstackrealign)
+          CMAKE_EOF
+      - name: Build the JUCE program
+        run: |
+          set +e
+          ROOT=$(cygpath -m "$PWD")
+          ENG="$ROOT/zynaddsubfx-3.0.3/build-engine"
+          ZYN_LIBS=$(find "$ENG" -name '*.a' -exec cygpath -m {} \; | sort | tr '\n' ';')
+          echo "engine libraries: $ZYN_LIBS"
+          python3 - > zyn-defs.txt <<'DEFEOF'
+          import json, re
+          cc = json.load(open("zynaddsubfx-3.0.3/build-engine/compile_commands.json"))
+          cmd = next(e["command"] for e in cc if e["file"].endswith("Master.cpp"))
+          defs = [t[2:] for t in cmd.split() if re.fullmatch(r"-D[A-Za-z_0-9]+(=[A-Za-z_0-9]+)?", t)]
+          print(";".join(sorted(set(defs))))
+          DEFEOF
+          echo "engine definitions: $(cat zyn-defs.txt)"
+          cmake -S juce-j0 -B build-juce -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+            -DCMAKE_CXX_FLAGS="-include cstdint -mstackrealign -D_WIN32_WINNT=0x0601 -DWINVER=0x0601" \
+            -DCMAKE_C_FLAGS="-mstackrealign -D_WIN32_WINNT=0x0601 -DWINVER=0x0601" \
+            -DJUCE_DIR=$(cygpath -m $HOME/JUCE) \
+            -DZYN_ROOT="$ROOT/zynaddsubfx-3.0.3" -DZYN_BUILD="$ENG" \
+            -DZYN_LIBS="$ZYN_LIBS" -DZYN_DEFS="$(cat zyn-defs.txt)" \
+            -DMINGW_PREFIX=$(cygpath -m /mingw32) > juce-cmake.log 2>&1
+          CMAKE_STATUS=$?
+          tail -n 25 juce-cmake.log
+          if [ $CMAKE_STATUS -ne 0 ]; then echo "CMAKE FAILED"; exit 1; fi
+          ninja -C build-juce -k 0 > juce-build.log 2>&1
+          STATUS=$?
+          echo "================ JUCE ERROR SUMMARY (scroll here) ================"
+          grep -n -E "error:|FAILED:|undefined reference|fatal error|too many sections" juce-build.log | head -40
+          echo "================ LAST 15 LINES ================"
+          tail -n 15 juce-build.log
+          echo "ninja exit code: $STATUS"
+          exit $STATUS
+      - name: Collect files
+        if: always()
+        run: |
+          mkdir -p out
+          EXE=$(find build-juce -name '*.exe' | head -n 1)
+          if [ -n "$EXE" ]; then
+            cp "$EXE" out/ZYNNM-XT-JUCE-J0.exe
+            echo "===== DLLs the exe still needs (should only be Windows system DLLs) ====="
+            objdump -p out/ZYNNM-XT-JUCE-J0.exe | grep "DLL Name"
+          else
+            echo "no exe was produced"
+          fi
+          cp -f engine-cmake.log engine-build.log juce-cmake.log juce-build.log out/ 2>/dev/null || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: zynnm-xt-juce-j0
+          path: out/

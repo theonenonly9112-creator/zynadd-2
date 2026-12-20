@@ -602,9 +602,12 @@ jobs:
         if: always()
         run: |
           mkdir -p out
-          EXE=$(find build-juce -name '*.exe' | head -n 1)
+          # the real program lives in the *_artefacts folder (other .exe files are CMake test programs)
+          EXE=$(find build-juce -path '*artefacts*' -name '*.exe' | head -n 1)
+          echo "all exe files found:"; find build-juce -name '*.exe' -exec ls -la {} \;
           if [ -n "$EXE" ]; then
             cp "$EXE" out/ZYNNM-XT-JUCE-J0.exe
+            echo "===== chosen exe ====="; ls -la out/ZYNNM-XT-JUCE-J0.exe
             echo "===== DLLs the exe still needs (should only be Windows system DLLs) ====="
             objdump -p out/ZYNNM-XT-JUCE-J0.exe | grep "DLL Name"
           else

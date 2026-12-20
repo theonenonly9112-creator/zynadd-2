@@ -605,11 +605,23 @@ jobs:
           # the real program lives in the *_artefacts folder (other .exe files are CMake test programs)
           EXE=$(find build-juce -path '*artefacts*' -name '*.exe' | head -n 1)
           echo "all exe files found:"; find build-juce -name '*.exe' -exec ls -la {} \;
+          # copy every non-system DLL a file needs (and what those DLLs need) next to the exe
+          copydeps() {
+            local file="$1" dest="$2"
+            for dll in $(objdump -p "$file" | grep "DLL Name" | awk '{print $3}'); do
+              if [ -f "/mingw32/bin/$dll" ] && [ ! -f "$dest/$dll" ]; then
+                cp "/mingw32/bin/$dll" "$dest/"
+                echo "bundled $dll"
+                copydeps "/mingw32/bin/$dll" "$dest"
+              fi
+            done
+          }
           if [ -n "$EXE" ]; then
             cp "$EXE" out/ZYNNM-XT-JUCE-J0.exe
             echo "===== chosen exe ====="; ls -la out/ZYNNM-XT-JUCE-J0.exe
-            echo "===== DLLs the exe still needs (should only be Windows system DLLs) ====="
-            objdump -p out/ZYNNM-XT-JUCE-J0.exe | grep "DLL Name"
+            echo "===== DLLs the exe needs (Windows system DLLs are fine) ====="
+            objdump -p out/ZYNNM-XT-JUCE-J0.exe | grep "DLL Name" | tee out/dlls-needed.txt
+            copydeps out/ZYNNM-XT-JUCE-J0.exe out
           else
             echo "no exe was produced"
           fi

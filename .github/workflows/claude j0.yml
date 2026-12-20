@@ -164,6 +164,10 @@ jobs:
           #include <thread>
           #include <utility>
 
+          // The engine's Nio library (InMgr.cpp) expects the program to provide this global,
+          // exactly like the original main.cpp does.
+          zyn::MiddleWare* middleware = nullptr;
+
           struct ZynEngine::Impl
           {
               zyn::Config               config;
@@ -194,6 +198,7 @@ jobs:
 
               // No UDP port is opened (patched out of MiddleWare.cpp), so no firewall prompt.
               impl->middleware = new zyn::MiddleWare (std::move (impl->synth), &impl->config);
+              ::middleware = impl->middleware;
               Impl::masterChanged (impl, impl->middleware->spawnMaster());
 
               impl->running = true;
@@ -214,6 +219,7 @@ jobs:
                   impl->worker.join();
 
               impl->master.store (nullptr);
+              ::middleware = nullptr;
               delete impl->middleware;
               delete impl;
           }

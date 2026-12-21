@@ -125,6 +125,10 @@ jobs:
           // It includes NO engine headers, so JUCE code can use it without name clashes.
           #pragma once
 
+          // Tiny diary file, so we can see how far start-up got (and why it died).
+          void zynLogInit (const char* path);
+          void zynLog (const char* message);
+
           class ZynEngine
           {
           public:
@@ -159,10 +163,30 @@ jobs:
 
           #include <atomic>
           #include <chrono>
+          #include <cstdio>
           #include <cstring>
           #include <ctime>
           #include <thread>
           #include <utility>
+
+          // ---- diary file ----
+          static char g_logPath[1024] = "zynnm-j0-log.txt";
+
+          void zynLogInit (const char* path)
+          {
+              std::snprintf (g_logPath, sizeof (g_logPath), "%s", path);
+              if (FILE* f = std::fopen (g_logPath, "w")) std::fclose (f);
+          }
+
+          void zynLog (const char* message)
+          {
+              if (FILE* f = std::fopen (g_logPath, "a"))
+              {
+                  std::fprintf (f, "%s\n", message);
+                  std::fflush (f);
+                  std::fclose (f);
+              }
+          }
 
           // The engine's Nio library (InMgr.cpp) expects the program to provide this global,
           // exactly like the original main.cpp does.
@@ -189,6 +213,7 @@ jobs:
           ZynEngine::ZynEngine (int sampleRate, int bufferSize)
               : impl (new Impl)
           {
+              zynLog ("ZynEngine: Config and SYNTH_T created");
               impl->sampleRate        = (unsigned) sampleRate;
               impl->synth.samplerate  = (unsigned) sampleRate;
               impl->synth.buffersize  = bufferSize;
@@ -197,11 +222,15 @@ jobs:
               zyn::sprng ((zyn::prng_t) std::time (nullptr));
 
               // No UDP port is opened (patched out of MiddleWare.cpp), so no firewall prompt.
+              zynLog ("ZynEngine: creating MiddleWare");
               impl->middleware = new zyn::MiddleWare (std::move (impl->synth), &impl->config);
+              zynLog ("ZynEngine: MiddleWare created");
               ::middleware = impl->middleware;
               Impl::masterChanged (impl, impl->middleware->spawnMaster());
+              zynLog ("ZynEngine: Master created");
 
               impl->running = true;
+              zynLog ("ZynEngine: starting middleware thread");
               impl->worker  = std::thread ([this]
               {
                   while (impl->running)
@@ -226,6 +255,9 @@ jobs:
 
           void ZynEngine::render (float* left, float* right, int numSamples)
           {
+              static bool firstRender = true;
+              if (firstRender) { firstRender = false; zynLog ("ZynEngine: first render call"); }
+
               zyn::Master* m = impl->master.load();
 
               if (m == nullptr)
@@ -271,6 +303,30 @@ jobs:
           #include <JuceHeader.h>
           #include <vector>
           #include "ZynEngine.h"
+          #include <csignal>
+          #include <cstdlib>
+          #include <exception>
+
+          //==============================================================================
+          // If the program dies, write the reason into the diary file first.
+          static void onSignal (int sig)
+          {
+              switch (sig)
+              {
+                  case SIGSEGV: zynLog ("CRASH: SIGSEGV (access violation / bad memory)"); break;
+                  case SIGILL:  zynLog ("CRASH: SIGILL (illegal CPU instruction - the build uses an instruction this CPU lacks)"); break;
+                  case SIGFPE:  zynLog ("CRASH: SIGFPE (arithmetic error)"); break;
+                  case SIGABRT: zynLog ("CRASH: SIGABRT (abort was called)"); break;
+                  default:      zynLog ("CRASH: unknown signal"); break;
+              }
+              std::_Exit (1);
+          }
+
+          static void onTerminate()
+          {
+              zynLog ("CRASH: std::terminate (an exception was thrown and nobody caught it)");
+              std::_Exit (1);
+          }
 
           //==============================================================================
           // A very small piano keyboard (mouse + computer keys A W S E D F T G Y H U J K)
@@ -385,6 +441,7 @@ jobs:
           public:
               MainComponent() : keyboard (keyState)
               {
+                  zynLog ("MainComponent: constructor start");
                   addAndMakeVisible (status);
                   addAndMakeVisible (keyboard);
                   status.setJustificationType (juce::Justification::centred);
@@ -397,7 +454,15 @@ jobs:
                   if (auto* dev = deviceManager.getCurrentAudioDevice())
                       sampleRate = dev->getCurrentSampleRate();
 
-                  engine.reset (new ZynEngine ((int) sampleRate, 128));
+                  zynLog ((juce::String ("MainComponent: audio device ready, sample rate ") + juce::String (sampleRate)
+                           + (err.isNotEmpty() ? juce::String (", AUDIO ERROR: ") + err : juce::String())).toRawUTF8());
+                  zynLog ("MainComponent: creating engine");
+
+                  try { engine.reset (new ZynEngine ((int) sampleRate, 128)); }
+                  catch (const std::exception& e) { zynLog ((juce::String ("MainComponent: ENGINE EXCEPTION: ") + e.what()).toRawUTF8()); }
+                  catch (...)                     { zynLog ("MainComponent: ENGINE UNKNOWN EXCEPTION"); }
+
+                  zynLog (engine ? "MainComponent: engine created" : "MainComponent: engine NOT created");
                   collector.reset (sampleRate);
                   keyState.addListener (&collector);
 
@@ -406,6 +471,7 @@ jobs:
 
                   deviceManager.addMidiInputDeviceCallback ({}, &collector);
                   deviceManager.addAudioCallback (this);
+                  zynLog ("MainComponent: audio callback added, constructor finished");
 
                   status.setText ("ZYNNM XT JUCE J0  -  engine running at " + juce::String (sampleRate)
                                   + " Hz.  Click the keys or press A W S E D F T G Y H U J K."
@@ -415,6 +481,7 @@ jobs:
 
               ~MainComponent() override
               {
+                  zynLog ("MainComponent: destructor");
                   deviceManager.removeAudioCallback (this);
                   deviceManager.removeMidiInputDeviceCallback ({}, &collector);
                   keyState.removeListener (&collector);
@@ -440,6 +507,8 @@ jobs:
 
               void audioDeviceIOCallback (const float**, int, float** out, int numOut, int numSamples) override
               {
+                  if (! loggedFirstCallback) { loggedFirstCallback = true; zynLog ("audio callback: first call"); }
+
                   for (int c = 0; c < numOut; ++c)
                       juce::FloatVectorOperations::clear (out[c], numSamples);
 
@@ -478,6 +547,7 @@ jobs:
               MiniKeyboard                 keyboard;
               std::unique_ptr<ZynEngine>   engine;
               std::vector<float>           scratch;
+              bool                         loggedFirstCallback = false;
           };
 
           //==============================================================================
@@ -487,8 +557,27 @@ jobs:
               const juce::String getApplicationName() override    { return "ZYNNM XT JUCE J0"; }
               const juce::String getApplicationVersion() override { return "0.0.1"; }
 
-              void initialise (const juce::String&) override      { window.reset (new MainWindow (getApplicationName())); }
-              void shutdown() override                            { window = nullptr; }
+              void initialise (const juce::String&) override
+              {
+                  zynLogInit (juce::File::getSpecialLocation (juce::File::currentExecutableFile)
+                                  .getSiblingFile ("zynnm-j0-log.txt").getFullPathName().toRawUTF8());
+                  zynLog ("app: initialise");
+
+                  std::signal (SIGSEGV, onSignal);
+                  std::signal (SIGILL,  onSignal);
+                  std::signal (SIGFPE,  onSignal);
+                  std::signal (SIGABRT, onSignal);
+                  std::set_terminate (onTerminate);
+
+                  window.reset (new MainWindow (getApplicationName()));
+                  zynLog ("app: window created");
+              }
+
+              void shutdown() override
+              {
+                  zynLog ("app: shutdown");
+                  window = nullptr;
+              }
               void systemRequestedQuit() override                 { quit(); }
 
               class MainWindow : public juce::DocumentWindow
@@ -503,7 +592,7 @@ jobs:
                       setVisible (true);
                   }
 
-                  void closeButtonPressed() override { juce::JUCEApplication::getInstance()->systemRequestedQuit(); }
+                  void closeButtonPressed() override { zynLog ("window: close button pressed"); juce::JUCEApplication::getInstance()->systemRequestedQuit(); }
               };
 
           private:

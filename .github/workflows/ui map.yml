@@ -1,4 +1,4 @@
-name: ZYNNM XT UI Map U0 DIAGNOSTIC (Windows 32-bit)
+name: ZYNNM XT UI Map U0 TEST LADDER (Windows 32-bit)
 
 # U0 = the UI map.  A JUCE program that reads layout.json (made from the ZynAddSubFX .fl files),
 # draws every original window with its sections, and has an EDIT MODE to move/resize sections.
@@ -969,15 +969,33 @@ jobs:
               const juce::String getApplicationName() override    { return "ZYNNM XT UI Map"; }
               const juce::String getApplicationVersion() override { return "0.0.1"; }
 
-              void initialise (const juce::String&) override
+              void initialise (const juce::String& commandLine) override
               {
-                  diary ("app: initialise entered");
+                  diary (("app: initialise entered, arguments: [" + commandLine + "]").toRawUTF8());
 
                   std::signal (SIGSEGV, onSignal);
                   std::signal (SIGILL,  onSignal);
                   std::signal (SIGFPE,  onSignal);
                   std::signal (SIGABRT, onSignal);
                   std::set_terminate (onTerminate);
+
+                  if (commandLine.contains ("quitnow"))
+                  {
+                      diary ("app: test 'quitnow' - quitting without creating any window");
+                      quit();
+                      return;
+                  }
+
+                  if (commandLine.contains ("emptywindow"))
+                  {
+                      diary ("app: test 'emptywindow' - creating a bare window");
+                      probeWindow.reset (new juce::DocumentWindow ("ZYNNM probe window", Pal::bg, juce::DocumentWindow::allButtons));
+                      probeWindow->setUsingNativeTitleBar (true);
+                      probeWindow->centreWithSize (420, 200);
+                      probeWindow->setVisible (true);
+                      diary ("app: bare window is visible");
+                      return;
+                  }
 
                   window.reset (new MainWindow (getApplicationName()));
                   diary ("app: window created");
@@ -986,6 +1004,7 @@ jobs:
               void shutdown() override
               {
                   diary ("app: shutdown");
+                  probeWindow = nullptr;
                   window = nullptr;
               }
 
@@ -1018,7 +1037,8 @@ jobs:
               };
 
           private:
-              std::unique_ptr<MainWindow> window;
+              std::unique_ptr<MainWindow>          window;
+              std::unique_ptr<juce::DocumentWindow> probeWindow;
           };
 
           START_JUCE_APPLICATION (MapApp)
@@ -1077,8 +1097,13 @@ jobs:
                   char* slash = std::strrchr (exe, '\\');
                   if (slash != NULL)
                   {
+                      char stem[MAX_PATH];
+                      std::snprintf (stem, sizeof (stem), "%s", slash + 1);
+                      char* dot = std::strrchr (stem, '.');
+                      if (dot != NULL) *dot = 0;
+
                       *(slash + 1) = 0;
-                      std::snprintf (g_path, sizeof (g_path), "%szynnm-early-log.txt", exe);
+                      std::snprintf (g_path, sizeof (g_path), "%s%s-early-log.txt", exe, stem);
                   }
               }
 
@@ -1097,6 +1122,20 @@ jobs:
               writeLine (GetCommandLineA());
           }
           EARLY_EOF
+          cat > b1.cpp <<'B1_EOF'
+          // b1.cpp - test 1: a program with NO JUCE, linked with the same flags and libraries as the map program.
+          #include <windows.h>
+
+          extern "C" void zynEarlyLog (const char* message);
+
+          int WINAPI WinMain (HINSTANCE, HINSTANCE, LPSTR, int)
+          {
+              zynEarlyLog ("b1: WinMain reached");
+              MessageBoxA (NULL, "b1 ran fine (same link line as the map program, but no JUCE).", "ZYNNM test b1", MB_OK);
+              zynEarlyLog ("b1: message box closed, exiting");
+              return 0;
+          }
+          B1_EOF
           cat > CMakeLists.txt <<'CMAKE_EOF'
           cmake_minimum_required(VERSION 3.15)
           project(ZynnmUiMap VERSION 0.0.1 LANGUAGES C CXX)
@@ -1128,72 +1167,15 @@ jobs:
               psapi dbghelp winpthread)
 
           target_link_options(ZynnmUiMap PRIVATE -static -static-libgcc -static-libstdc++ -mstackrealign)
+
+          # test program 1: no JUCE, same libraries and link flags
+          add_executable(b1 WIN32 b1.cpp Early.cpp)
+          target_link_libraries(b1 PRIVATE
+              ws2_32 winmm ole32 oleaut32 uuid setupapi shlwapi version imm32
+              comdlg32 gdi32 wininet rpcrt4 comctl32 user32 shell32 advapi32 kernel32
+              psapi dbghelp winpthread)
+          target_link_options(b1 PRIVATE -static -static-libgcc -static-libstdc++ -mstackrealign)
           CMAKE_EOF
-      - name: Build the tiny test programs
-        run: |
-          mkdir -p tests && cd tests
-          cat > t1.cpp <<'T1_EOF'
-          // t1.cpp - tiny test program: does a program from this compiler run on this PC at all?
-          // Writes t1-log.txt next to the exe, then shows a message box.
-          #include <windows.h>
-          #include <chrono>
-          #include <cstdio>
-          #include <cstring>
-          #include <stdexcept>
-          #include <string>
-          #include <thread>
-
-          static char g_path[MAX_PATH + 40] = "";
-
-          static void logLine (const char* s)
-          {
-              if (g_path[0] == 0) return;
-              HANDLE h = CreateFileA (g_path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
-                                      OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-              if (h == INVALID_HANDLE_VALUE) return;
-              DWORD n = 0;
-              WriteFile (h, s, (DWORD) std::strlen (s), &n, NULL);
-              WriteFile (h, "\r\n", 2, &n, NULL);
-              CloseHandle (h);
-          }
-
-          int WINAPI WinMain (HINSTANCE, HINSTANCE, LPSTR, int)
-          {
-              char exe[MAX_PATH];
-              const DWORD len = GetModuleFileNameA (NULL, exe, MAX_PATH);
-              if (len > 0 && len < MAX_PATH)
-              {
-                  char* slash = std::strrchr (exe, '\\');
-                  if (slash != NULL) { *(slash + 1) = 0; std::snprintf (g_path, sizeof (g_path), "%st1-log.txt", exe); }
-              }
-              HANDLE h = CreateFileA (g_path, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-              if (h != INVALID_HANDLE_VALUE) CloseHandle (h);
-
-              logLine ("t1: started");
-
-              std::string s = "hello";
-              s += " world";
-              logLine (("t1: std::string ok: " + s).c_str());
-
-              try { throw std::runtime_error ("test"); }
-              catch (const std::exception& e) { logLine (("t1: exception caught ok: " + std::string (e.what())).c_str()); }
-
-              std::thread t ([] { logLine ("t1: second thread running"); });
-              t.join();
-              logLine ("t1: thread joined");
-
-              std::this_thread::sleep_for (std::chrono::milliseconds (50));
-              logLine ("t1: sleep_for ok");
-
-              logLine ("t1: all steps passed");
-              MessageBoxA (NULL, "This test program ran fine on your PC.", "ZYNNM test t1", MB_OK);
-              return 0;
-          }
-          T1_EOF
-          FLAGS="-O2 -include cstdint -mstackrealign -D_WIN32_WINNT=0x0601 -DWINVER=0x0601 -mwindows"
-          g++ $FLAGS -static -static-libgcc -static-libstdc++ t1.cpp -o t1-static.exe
-          g++ $FLAGS t1.cpp -o t1-dynamic.exe
-          ls -la *.exe
       - name: Build the JUCE program
         run: |
           set +e
@@ -1228,19 +1210,42 @@ jobs:
               fi
             done
           }
-          # the real program lives in the *_artefacts folder (other .exe files are CMake test programs)
+          echo "all exe files found:"; find build-juce -name '*.exe' -exec ls -la {} \;
           EXE=$(find build-juce -path '*artefacts*' -name '*.exe' | head -n 1)
           if [ -n "$EXE" ]; then cp "$EXE" out/ZYNNM-XT-UI-Map-U0.exe; else echo "no JUCE exe was produced"; fi
-          cp -f tests/t1-static.exe tests/t1-dynamic.exe out/ 2>/dev/null || true
+          B1=$(find build-juce -maxdepth 2 -name 'b1.exe' | head -n 1)
+          if [ -n "$B1" ]; then cp "$B1" out/b1.exe; else echo "no b1.exe was produced"; fi
           for f in out/*.exe; do
             echo "===== $f ====="; ls -la "$f"
             objdump -p "$f" | grep "DLL Name" | tee "out/dlls-$(basename "$f" .exe).txt"
             copydeps "$f" out
           done
+          # one double-click launcher per test: runs it, shows the exit code and the early log
+          mkbat() {
+            local name="$1" exe="$2" args="$3" log="$4" text="$5"
+            {
+              echo '@echo off'
+              echo 'cd /d "%~dp0"'
+              echo "echo $text"
+              echo 'start /wait "" '"$exe $args"
+              echo 'echo.'
+              echo 'echo ===== exit code: %errorlevel% ====='
+              echo "echo ===== early log - $log ====="
+              echo 'type "'"$log"'"'
+              echo 'echo.'
+              echo 'pause'
+            } > "out/$name"
+            sed -i 's/$/\r/' "out/$name"
+          }
+          mkbat "run-1-b1-no-juce.bat"      b1.exe                  ""            "b1-early-log.txt"                 "Test 1: a program with no JUCE. Click OK on the message box."
+          mkbat "run-2-map-quitnow.bat"     ZYNNM-XT-UI-Map-U0.exe  "quitnow"     "ZYNNM-XT-UI-Map-U0-early-log.txt" "Test 2: the JUCE program starts and quits at once, no window."
+          mkbat "run-3-map-emptywindow.bat" ZYNNM-XT-UI-Map-U0.exe  "emptywindow" "ZYNNM-XT-UI-Map-U0-early-log.txt" "Test 3: the JUCE program shows an empty window. Close the window to continue."
+          mkbat "run-4-map-full.bat"        ZYNNM-XT-UI-Map-U0.exe  ""            "ZYNNM-XT-UI-Map-U0-early-log.txt" "Test 4: the full map program. Close its window to continue."
           cp -f layout.json out/ 2>/dev/null || true
           cp -f juce-cmake.log juce-build.log out/ 2>/dev/null || true
+          ls -la out
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: zynnm-xt-ui-map-u0-diag
+          name: zynnm-xt-ui-map-u0-ladder
           path: out/

@@ -1,4 +1,4 @@
-name: ZYNNM XT UI Map U0 TEST LADDER (Windows 32-bit)
+name: ZYNNM XT UI Map U0 TEST LADDER 2 (Windows 32-bit)
 
 # U0 = the UI map.  A JUCE program that reads layout.json (made from the ZynAddSubFX .fl files),
 # draws every original window with its sections, and has an EDIT MODE to move/resize sections.
@@ -363,6 +363,11 @@ jobs:
           {
               zynEarlyLog (message);
           }
+
+          static struct MainStaticMarker
+          {
+              MainStaticMarker() { diary ("ctor: Main.cpp static initialisers are running"); }
+          } g_mainStaticMarker;
 
           static void onSignal (int sig)
           {
@@ -1045,17 +1050,42 @@ jobs:
           MAIN_EOF
           cat > Early.cpp <<'EARLY_EOF'
           // Early.cpp - runs BEFORE JUCE starts (no JUCE code in here).
-          // Writes zynnm-early-log.txt next to the exe, and records any Windows crash with its address.
+          // Writes <exe name>-early-log.txt next to the exe and records any Windows crash with its address.
+          //  - zynEntry   : the program's very first instruction (set as the entry point by the linker)
+          //  - plain ctor : a normal start-up constructor
+          //  - ctor 101   : an early-priority start-up constructor
           #include <windows.h>
           #include <cstdio>
           #include <cstdlib>
           #include <cstring>
 
-          static char g_path[MAX_PATH + 40] = "";
+          static char g_path[MAX_PATH + 80] = "";
+
+          static void initPath()
+          {
+              if (g_path[0] != 0) return;
+
+              char exe[MAX_PATH];
+              const DWORD len = GetModuleFileNameA (NULL, exe, MAX_PATH);
+              if (len == 0 || len >= MAX_PATH) return;
+
+              char* slash = std::strrchr (exe, '\\');
+              if (slash == NULL) return;
+
+              char stem[MAX_PATH];
+              std::snprintf (stem, sizeof (stem), "%s", slash + 1);
+              char* dot = std::strrchr (stem, '.');
+              if (dot != NULL) *dot = 0;
+
+              *(slash + 1) = 0;
+              std::snprintf (g_path, sizeof (g_path), "%s%s-early-log.txt", exe, stem);
+          }
 
           static void writeLine (const char* s)
           {
+              initPath();
               if (g_path[0] == 0) return;
+
               HANDLE h = CreateFileA (g_path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
                                       OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
               if (h == INVALID_HANDLE_VALUE) return;
@@ -1087,55 +1117,38 @@ jobs:
 
           static void onAtExit() { writeLine ("early: atexit handlers running (the program is exiting normally)"); }
 
-          __attribute__((constructor (101))) static void earlyInit()
+          // ---- the program's first instruction ----
+          extern "C" int WinMainCRTStartup (void);
+
+          extern "C" void zynEntry (void)
           {
-              char exe[MAX_PATH];
-              const DWORD len = GetModuleFileNameA (NULL, exe, MAX_PATH);
-
-              if (len > 0 && len < MAX_PATH)
-              {
-                  char* slash = std::strrchr (exe, '\\');
-                  if (slash != NULL)
-                  {
-                      char stem[MAX_PATH];
-                      std::snprintf (stem, sizeof (stem), "%s", slash + 1);
-                      char* dot = std::strrchr (stem, '.');
-                      if (dot != NULL) *dot = 0;
-
-                      *(slash + 1) = 0;
-                      std::snprintf (g_path, sizeof (g_path), "%s%s-early-log.txt", exe, stem);
-                  }
-              }
-
-              // start a fresh log
+              initPath();
               HANDLE h = CreateFileA (g_path, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
               if (h != INVALID_HANDLE_VALUE) CloseHandle (h);
 
+              writeLine ("entry: first instruction reached (before any C++ start-up code)");
+              WinMainCRTStartup();
+          }
+
+          // ---- start-up constructors ----
+          __attribute__((constructor)) static void plainCtor()
+          {
+              writeLine ("ctor: plain-priority start-up constructor ran");
+          }
+
+          __attribute__((constructor (101))) static void earlyInit()
+          {
               SetUnhandledExceptionFilter (onCrash);
               std::atexit (onAtExit);
 
               char buf[200];
               const DWORD v = GetVersion();
-              std::snprintf (buf, sizeof (buf), "early: process started (before JUCE). Windows version %lu.%lu",
+              std::snprintf (buf, sizeof (buf), "ctor: priority-101 start-up constructor ran. Windows version %lu.%lu",
                              (unsigned long) (v & 0xff), (unsigned long) ((v >> 8) & 0xff));
               writeLine (buf);
               writeLine (GetCommandLineA());
           }
           EARLY_EOF
-          cat > b1.cpp <<'B1_EOF'
-          // b1.cpp - test 1: a program with NO JUCE, linked with the same flags and libraries as the map program.
-          #include <windows.h>
-
-          extern "C" void zynEarlyLog (const char* message);
-
-          int WINAPI WinMain (HINSTANCE, HINSTANCE, LPSTR, int)
-          {
-              zynEarlyLog ("b1: WinMain reached");
-              MessageBoxA (NULL, "b1 ran fine (same link line as the map program, but no JUCE).", "ZYNNM test b1", MB_OK);
-              zynEarlyLog ("b1: message box closed, exiting");
-              return 0;
-          }
-          B1_EOF
           cat > CMakeLists.txt <<'CMAKE_EOF'
           cmake_minimum_required(VERSION 3.15)
           project(ZynnmUiMap VERSION 0.0.1 LANGUAGES C CXX)
@@ -1166,15 +1179,7 @@ jobs:
               comdlg32 gdi32 wininet rpcrt4 comctl32 user32 shell32 advapi32 kernel32
               psapi dbghelp winpthread)
 
-          target_link_options(ZynnmUiMap PRIVATE -static -static-libgcc -static-libstdc++ -mstackrealign)
-
-          # test program 1: no JUCE, same libraries and link flags
-          add_executable(b1 WIN32 b1.cpp Early.cpp)
-          target_link_libraries(b1 PRIVATE
-              ws2_32 winmm ole32 oleaut32 uuid setupapi shlwapi version imm32
-              comdlg32 gdi32 wininet rpcrt4 comctl32 user32 shell32 advapi32 kernel32
-              psapi dbghelp winpthread)
-          target_link_options(b1 PRIVATE -static -static-libgcc -static-libstdc++ -mstackrealign)
+          target_link_options(ZynnmUiMap PRIVATE -static -static-libgcc -static-libstdc++ -mstackrealign -Wl,-e,_zynEntry)
           CMAKE_EOF
       - name: Build the JUCE program
         run: |
@@ -1213,8 +1218,6 @@ jobs:
           echo "all exe files found:"; find build-juce -name '*.exe' -exec ls -la {} \;
           EXE=$(find build-juce -path '*artefacts*' -name '*.exe' | head -n 1)
           if [ -n "$EXE" ]; then cp "$EXE" out/ZYNNM-XT-UI-Map-U0.exe; else echo "no JUCE exe was produced"; fi
-          B1=$(find build-juce -maxdepth 2 -name 'b1.exe' | head -n 1)
-          if [ -n "$B1" ]; then cp "$B1" out/b1.exe; else echo "no b1.exe was produced"; fi
           for f in out/*.exe; do
             echo "===== $f ====="; ls -la "$f"
             objdump -p "$f" | grep "DLL Name" | tee "out/dlls-$(basename "$f" .exe).txt"
@@ -1226,6 +1229,7 @@ jobs:
             {
               echo '@echo off'
               echo 'cd /d "%~dp0"'
+              echo 'if exist "'"$log"'" del "'"$log"'"'
               echo "echo $text"
               echo 'start /wait "" '"$exe $args"
               echo 'echo.'
@@ -1237,15 +1241,14 @@ jobs:
             } > "out/$name"
             sed -i 's/$/\r/' "out/$name"
           }
-          mkbat "run-1-b1-no-juce.bat"      b1.exe                  ""            "b1-early-log.txt"                 "Test 1: a program with no JUCE. Click OK on the message box."
-          mkbat "run-2-map-quitnow.bat"     ZYNNM-XT-UI-Map-U0.exe  "quitnow"     "ZYNNM-XT-UI-Map-U0-early-log.txt" "Test 2: the JUCE program starts and quits at once, no window."
-          mkbat "run-3-map-emptywindow.bat" ZYNNM-XT-UI-Map-U0.exe  "emptywindow" "ZYNNM-XT-UI-Map-U0-early-log.txt" "Test 3: the JUCE program shows an empty window. Close the window to continue."
-          mkbat "run-4-map-full.bat"        ZYNNM-XT-UI-Map-U0.exe  ""            "ZYNNM-XT-UI-Map-U0-early-log.txt" "Test 4: the full map program. Close its window to continue."
+          mkbat "run-1-map-quitnow.bat"     ZYNNM-XT-UI-Map-U0.exe  "quitnow"     "ZYNNM-XT-UI-Map-U0-early-log.txt" "Test 1: the JUCE program starts and quits at once, no window."
+          mkbat "run-2-map-emptywindow.bat" ZYNNM-XT-UI-Map-U0.exe  "emptywindow" "ZYNNM-XT-UI-Map-U0-early-log.txt" "Test 2: the JUCE program shows an empty window. Close the window to continue."
+          mkbat "run-3-map-full.bat"        ZYNNM-XT-UI-Map-U0.exe  ""            "ZYNNM-XT-UI-Map-U0-early-log.txt" "Test 3: the full map program. Close its window to continue."
           cp -f layout.json out/ 2>/dev/null || true
           cp -f juce-cmake.log juce-build.log out/ 2>/dev/null || true
           ls -la out
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: zynnm-xt-ui-map-u0-ladder
+          name: zynnm-xt-ui-map-u0-ladder2
           path: out/

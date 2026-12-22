@@ -1,8 +1,8 @@
-name: ZYNNM XT UI Map U0 TEST LADDER 2 (Windows 32-bit)
+name: ZYNNM XT JUCE J0 (Windows 32-bit)
 
-# U0 = the UI map.  A JUCE program that reads layout.json (made from the ZynAddSubFX .fl files),
-# draws every original window with its sections, and has an EDIT MODE to move/resize sections.
-# No sound engine in U0.  Needs zynaddsubfx-3.0.3-bluegreen-theme.tar.bz2 in the repository root.
+# J0 = foundation test.  Engine (no screen) + JUCE 6.0.8 in one program.
+# Opens a JUCE window with a small keyboard and plays the ZynAddSubFX sound engine.
+# Needs zynaddsubfx-3.0.3-bluegreen-theme.tar.bz2 in the repository root (same file as stage 23).
 
 on:
   workflow_dispatch:
@@ -10,7 +10,7 @@ on:
 jobs:
   build:
     runs-on: windows-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
     defaults:
       run:
         shell: msys2 {0}
@@ -27,956 +27,541 @@ jobs:
             curl
             tar
             bzip2
+            zip
             python
             mingw-w64-i686-toolchain
             mingw-w64-i686-cmake
             mingw-w64-i686-ninja
+            mingw-w64-i686-zlib
+            mingw-w64-i686-pkgconf
+      - name: Build fftw
+        run: |
+          mkdir -p $HOME/deps && cd $HOME/deps
+          curl -fLO https://www.fftw.org/fftw-3.3.10.tar.gz
+          tar xzf fftw-3.3.10.tar.gz && cd fftw-3.3.10
+          ./configure --prefix=/mingw32 --enable-shared --enable-static --with-our-malloc --disable-fortran
+          make -j4 && make install
+      - name: Build mxml
+        run: |
+          cd $HOME/deps
+          curl -fLO https://github.com/michaelrsweet/mxml/releases/download/v2.12/mxml-2.12.tar.gz
+          tar xzf mxml-2.12.tar.gz && cd mxml-2.12
+          CFLAGS="-include io.h -Wno-error=implicit-function-declaration" ./configure --prefix=/mingw32 --disable-shared
+          make libmxml.a
+          cp mxml.h /mingw32/include/
+          cp libmxml.a /mingw32/lib/
+          mkdir -p /mingw32/lib/pkgconfig
+          cat > /mingw32/lib/pkgconfig/mxml.pc <<PCEOF
+          prefix=/mingw32
+          libdir=\${prefix}/lib
+          includedir=\${prefix}/include
+          Name: mxml
+          Description: Mini-XML library
+          Version: 2.12
+          Libs: -L\${libdir} -lmxml
+          Cflags: -I\${includedir}
+          PCEOF
+      - name: Build liblo
+        env:
+          CFLAGS: -O2 -Wno-error=implicit-function-declaration -Wno-error=int-conversion
+        run: |
+          cd $HOME/deps
+          curl -fLO https://github.com/radarsat1/liblo/releases/download/0.32/liblo-0.32.tar.gz
+          tar xzf liblo-0.32.tar.gz && cd liblo-0.32
+          ./configure --prefix=/mingw32 --enable-shared --enable-static --disable-tests --disable-examples --disable-tools
+          make -j4 && make install
       - name: Get JUCE 6.0.8
         run: |
           git clone --depth 1 --branch 6.0.8 https://github.com/juce-framework/JUCE.git $HOME/JUCE
           ls $HOME/JUCE | head -20
-      - name: Unpack ZynAddSubFX source (only the .fl screen files are used)
+      - name: Unpack engine source and remove its network port
         run: |
           tar xjf zynaddsubfx-3.0.3-bluegreen-theme.tar.bz2
-          ls zynaddsubfx-3.0.3/src/UI/*.fl
-      - name: Make the layout map from the .fl files
-        run: |
-          cat > fl2json.py <<'FL2JSON_EOF'
-          #!/usr/bin/env python3
-          """fl2json.py - parse FLUID (.fl) files into a JSON widget model.
-
-          Usage: fl2json.py <UI dir or .fl files...> -o model.json
+          cat > patch_mw.py <<'PATCHEOF'
+          import sys
+          p = sys.argv[1]
+          s = open(p, encoding='utf-8').read()
+          old = """    if(preferrred_port != -1)
+                  server = lo_server_new_with_proto(to_s(preferrred_port).c_str(),
+                                                    LO_UDP, liblo_error_cb);
+              else
+                  server = lo_server_new_with_proto(NULL, LO_UDP, liblo_error_cb);
           """
-          import json, re, sys, os, glob, argparse
-
-          # ---------- tokenizer: barewords and {braced groups} ----------
-          def tokenize(s):
-              toks, i, n = [], 0, len(s)
-              while i < n:
-                  c = s[i]
-                  if c.isspace():
-                      i += 1
-                  elif c == '#' and (not toks or True) and s.startswith('#', i) and _line_start(s, i):
-                      while i < n and s[i] != '\n':
-                          i += 1
-                  elif c == '{':
-                      depth, j = 1, i + 1
-                      while j < n and depth:
-                          if s[j] == '\\':
-                              j += 2
-                              continue
-                          if s[j] == '{':
-                              depth += 1
-                          elif s[j] == '}':
-                              depth -= 1
-                          j += 1
-                      toks.append(('B', s[i + 1:j - 1]))
-                      i = j
-                  elif c == '}':          # stray close (shouldn't happen at top level)
-                      i += 1
-                  else:
-                      j = i
-                      while j < n and not s[j].isspace() and s[j] not in '{}':
-                          j += 1
-                      toks.append(('W', s[i:j]))
-                      i = j
-              return toks
-
-          def _line_start(s, i):
-              k = i - 1
-              while k >= 0 and s[k] in ' \t':
-                  k -= 1
-              return k < 0 or s[k] == '\n'
-
-          # ---------- structure parser ----------
-          VALUE_KEYS = {
-              'label', 'tooltip', 'xywh', 'box', 'down_box', 'color', 'selection_color',
-              'labelcolor', 'labeltype', 'labelfont', 'labelsize', 'textsize', 'textfont',
-              'textcolor', 'align', 'type', 'step', 'minimum', 'maximum', 'value', 'callback',
-              'user_data', 'user_data_type', 'code0', 'code1', 'code2', 'code3', 'class',
-              'shortcut', 'when', 'size_range', 'image', 'deimage', 'mode', 'gap', 'comment',
-              'slider_size', 'xclass', 'hotspot', 'tooltip', 'divider_x', 'color2', 'private',
-              'public', 'local', 'global', 'protected', 'name',
-          }
-
-          def parse_attrs(text):
-              t = tokenize(text)
-              d, flags, i = {}, [], 0
-              while i < len(t):
-                  k, v = t[i]
-                  if k == 'W' and v in VALUE_KEYS and i + 1 < len(t) and v not in ('private', 'public', 'local', 'global', 'protected'):
-                      d[v] = t[i + 1][1]
-                      i += 2
-                  elif k == 'W':
-                      flags.append(v)
-                      i += 1
-                  else:
-                      i += 1
-              return d, flags
-
-          def parse_items(toks):
-              """toks -> list of nodes {type,name,attrs,flags,children}"""
-              items, i, n = [], 0, len(toks)
-              while i < n:
-                  k, v = toks[i]
-                  if k != 'W':
-                      i += 1
-                      continue
-                  if v in ('version', 'header_name', 'code_name'):
-                      i += 2
-                      continue
-                  node = {'type': v, 'name': None, 'attrs': {}, 'flags': [], 'children': []}
-                  i += 1
-                  if i < n:            # name
-                      node['name'] = toks[i][1]
-                      i += 1
-                  if i < n and toks[i][0] == 'B':          # attrs
-                      node['attrs'], node['flags'] = parse_attrs(toks[i][1])
-                      node['raw_attrs'] = toks[i][1]
-                      i += 1
-                  if i < n and toks[i][0] == 'B':          # children
-                      node['children'] = parse_items(tokenize(toks[i][1]))
-                      i += 1
-                  items.append(node)
-              return items
-
-          # ---------- model extraction ----------
-          INIT_RE = re.compile(r'init\(\s*"([^"]*)"')
-          GEOM_RE = re.compile(r'-?\d+')
-
-          def geom(attrs):
-              if 'xywh' not in attrs:
-                  return None
-              g = [int(x) for x in GEOM_RE.findall(attrs['xywh'])]
-              return g[:4] if len(g) >= 4 else None
-
-          def widget(node):
-              a = node['attrs']
-              w = {
-                  'fltk': node['type'],
-                  'name': node['name'],
-                  'osc_class': a.get('class'),
-                  'xywh': geom(a),
-                  'label': a.get('label'),
-                  'tooltip': a.get('tooltip'),
-              }
-              for k in ('min', 'max', 'step', 'value'):
-                  pass
-              for src, dst in (('minimum', 'min'), ('maximum', 'max'), ('step', 'step'), ('value', 'value'),
-                               ('box', 'box'), ('color', 'color'), ('labelsize', 'labelsize'),
-                               ('align', 'align'), ('type', 'subtype'), ('labeltype', 'labeltype')):
-                  if src in a:
-                      w[dst] = a[src]
-              # osc path
-              for ck in ('code0', 'code1', 'code2', 'code3'):
-                  if ck in a:
-                      m = INIT_RE.search(a[ck])
-                      if m:
-                          w['osc'] = m.group(1)
-                      else:
-                          w.setdefault('code', []).append(a[ck])
-              if 'visible' in node['flags']:
-                  w['visible'] = True
-              kids = []
-              for c in node['children']:
-                  if c['type'] == 'MenuItem':
-                      w.setdefault('items', []).append(c['attrs'].get('label', ''))
-                  elif c['type'].startswith('Fl_') or c['type'] == 'Fl_Window':
-                      kids.append(widget(c))
-                  elif c['type'] == 'code':
-                      pass
-              if kids:
-                  w['children'] = kids
-              return w
-
-          def collect(items, out, cls=None):
-              for it in items:
-                  t = it['type']
-                  if t == 'class':
-                      collect(it['children'], out, cls=it['name'])
-                  elif t == 'Function':
-                      collect(it['children'], out, cls=cls)
-                  elif t == 'Fl_Window':
-                      out.append({'class': cls, 'window': widget(it)})
-                  elif t.startswith('Fl_') and cls:
-                      # widgets directly under a Function (rare)
-                      out.append({'class': cls, 'window': widget(it)})
-
-          def convert(path):
-              txt = open(path, encoding='utf-8', errors='replace').read()
-              items = parse_items(tokenize(txt))
-              out = []
-              collect(items, out)
-              return out
-
-          def walk(w):
-              yield w
-              for c in w.get('children', []):
-                  yield from walk(c)
-
-          def main():
-              ap = argparse.ArgumentParser()
-              ap.add_argument('paths', nargs='+')
-              ap.add_argument('-o', '--out', default='model.json')
-              a = ap.parse_args()
-              files = []
-              for p in a.paths:
-                  files += sorted(glob.glob(os.path.join(p, '*.fl'))) if os.path.isdir(p) else [p]
-              model = {}
-              for f in files:
-                  model[os.path.basename(f)] = convert(f)
-              json.dump(model, open(a.out, 'w'), indent=1)
-              # stats
-              tw = tt = to = 0
-              types = {}
-              for f, wins in model.items():
-                  nw = 0
-                  for e in wins:
-                      for w in walk(e['window']):
-                          nw += 1
-                          types[w['fltk']] = types.get(w['fltk'], 0) + 1
-                          if w.get('osc'):
-                              to += 1
-                  tw += nw
-                  print(f"{f:20s} windows={len(wins):3d} widgets={nw}")
-              print(f"TOTAL widgets={tw}  with OSC path={to}")
-              print(sorted(types.items(), key=lambda x: -x[1]))
-
-          if __name__ == '__main__':
-              main()
-          FL2JSON_EOF
-          cat > make_layout.py <<'MAKELAYOUT_EOF'
-          #!/usr/bin/env python3
-          """make_layout.py - turn model.json (from fl2json.py) into layout.json for the ZYNNM XT UI map.
-
-          layout.json = a list of pages (one per original ZynAddSubFX window).
-          Each widget has: kind, label, osc (engine parameter path), cls, x, y, w, h and optional children.
-          x,y are relative to the parent section, so moving a section moves everything inside it.
+          new = """    (void)preferrred_port;
+              server = NULL; /* ZYNNM XT: no UDP port is opened, so no firewall prompt */
           """
-          import json, sys
-
-          GRAPH_WORDS = ('Graph', 'EnvelopeFreeEdit')
-          SUBPANELS = ('EnvelopeUI', 'LFOUI', 'FilterUI', 'EffUI', 'SimpleEffUI', 'PartUI', 'ADvoiceUI')
-          FLTK_KIND = {
-              'Fl_Dial': 'dial', 'Fl_Button': 'button', 'Fl_Check_Button': 'check', 'Fl_Light_Button': 'check',
-              'Fl_Choice': 'choice', 'Fl_Menu_Button': 'choice', 'Fl_Counter': 'counter',
-              'Fl_Slider': 'slider', 'Fl_Value_Slider': 'slider', 'Fl_Roller': 'slider', 'Fl_Scrollbar': 'slider',
-              'Fl_Value_Output': 'value', 'Fl_Value_Input': 'value', 'Fl_Input': 'value', 'Fl_Output': 'value',
-              'Fl_Box': 'label', 'Fl_Group': 'group', 'Fl_Pack': 'group', 'Fl_Scroll': 'group', 'Fl_Tabs': 'group',
-              'Fl_Text_Display': 'list', 'Fl_Browser': 'list', 'Fl_Menu_Bar': 'button',
-          }
-
-          def kind_of(w):
-              o = w.get('osc_class') or ''
-              if 'VirKeys' in o: return 'keyboard'
-              if o.startswith('Vu'): return 'meter'
-              if o in SUBPANELS: return 'subpanel'
-              if any(g in o for g in GRAPH_WORDS): return 'graph'
-              if o in ('BankView', 'BankList', 'BankViewControls') or 'ListView' in o: return 'list'
-              for word, kind in (('Dial', 'dial'), ('Slider', 'slider'), ('Check', 'check'), ('Choice', 'choice'),
-                                 ('Counter', 'counter'), ('Button', 'button')):
-                  if word in o: return kind
-              if any(x in o for x in ('Input', 'Output', 'Numeric', 'Value')): return 'value'
-              if 'Group' in o or 'Window' in o: return 'group'
-              return FLTK_KIND.get(w['fltk'], 'custom')
-
-          counter = [0]
-
-          def convert(w, parent_xy):
-              """returns list of nodes (a widget without geometry is skipped but its children are kept)"""
-              g = w.get('xywh')
-              kids_parent = parent_xy
-              node = None
-              if g:
-                  x, y, ww, hh = g
-                  counter[0] += 1
-                  node = {
-                      'id': counter[0], 'kind': kind_of(w), 'fltk': w['fltk'], 'cls': w.get('osc_class') or '',
-                      'label': w.get('label') or '', 'tip': w.get('tooltip') or '', 'osc': w.get('osc') or '',
-                      'x': x - parent_xy[0], 'y': y - parent_xy[1], 'w': ww, 'h': hh,
-                  }
-                  if w.get('items'): node['items'] = w['items']
-                  kids_parent = (x, y)
-              kids = []
-              for c in w.get('children', []):
-                  kids += convert(c, kids_parent)
-              if node is None:
-                  return kids
-              if kids:
-                  node['children'] = kids
-              return [node]
-
-          def main():
-              src = sys.argv[1]
-              out = sys.argv[3] if len(sys.argv) > 3 and sys.argv[2] == '-o' else 'layout.json'
-              model = json.load(open(src))
-              pages = []
-              for fname, entries in model.items():
-                  for e in entries:
-                      win = e['window']
-                      if not win.get('xywh'):
-                          continue
-                      wx, wy, ww, hh = win['xywh']
-                      widgets = []
-                      for c in win.get('children', []):
-                          widgets += convert(c, (0, 0))
-                      pages.append({
-                          'id': f"{e['class']}/{win['name']}", 'file': fname, 'class': e['class'], 'title': win['name'] or '',
-                          'label': win.get('label') or '', 'w': ww, 'h': hh, 'widgets': widgets,
-                      })
-              layout = {'version': 1, 'source': 'ZynAddSubFX 3.0.3 (.fl files)', 'pages': pages}
-              json.dump(layout, open(out, 'w'), indent=1)
-              n = counter[0]
-              print(f"{len(pages)} pages, {n} widgets -> {out}")
-
-          if __name__ == '__main__':
-              main()
-          MAKELAYOUT_EOF
-          python3 fl2json.py zynaddsubfx-3.0.3/src/UI -o model.json
-          python3 make_layout.py model.json -o layout.json
-          ls -la layout.json
-      - name: Write the U0 program
+          if old not in s:
+              print("PATCH DID NOT APPLY: MiddleWare.cpp server block not found"); sys.exit(1)
+          open(p, 'w', encoding='utf-8').write(s.replace(old, new, 1))
+          print("patched", p)
+          PATCHEOF
+          python3 patch_mw.py zynaddsubfx-3.0.3/src/Misc/MiddleWare.cpp
+      - name: Build the sound engine (no screen)
         run: |
-          mkdir -p juce-u0
-          cd juce-u0
-          cat > Main.cpp <<'MAIN_EOF'
-          // ZYNNM XT UI MAP (U0)
-          // Reads layout.json (the map of every ZynAddSubFX window/section/control), draws it,
-          // and lets you move/resize sections in EDIT MODE, then save layout-edited.json.
-          // No sound engine here yet. Later the engine is mapped onto this layout and editing gets locked.
-          #include <JuceHeader.h>
-          #include <csignal>
+          cd zynaddsubfx-3.0.3
+          mkdir build-engine && cd build-engine
+          cmake .. -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+            -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
+            -DCMAKE_CXX_FLAGS="-include cstdint -fno-omit-frame-pointer -mstackrealign -D_WIN32_WINNT=0x0601 -DWINVER=0x0601" \
+            -DCMAKE_C_FLAGS="-fno-omit-frame-pointer -mstackrealign -D_WIN32_WINNT=0x0601 -DWINVER=0x0601" \
+            -DGuiModule=off -DCompileTests=OFF -DPaEnable=OFF \
+            -DJackEnable=OFF -DAlsaEnable=OFF -DOssEnable=OFF > ../../engine-cmake.log 2>&1 || (tail -n 40 ../../engine-cmake.log; exit 1)
+          set +e
+          ninja -k 0 zynaddsubfx_core zynaddsubfx_nio zynaddsubfx_gui_bridge > ../../engine-build.log 2>&1
+          STATUS=$?
+          echo "================ ENGINE ERROR SUMMARY ================"
+          grep -n -E "error:|FAILED:|undefined reference|fatal error" ../../engine-build.log | head -40
+          echo "================ LAST 15 LINES ================"
+          tail -n 15 ../../engine-build.log
+          echo "ninja exit code: $STATUS"
+          exit $STATUS
+      - name: Write the J0 program
+        run: |
+          mkdir -p juce-j0
+          cd juce-j0
+          cat > ZynEngine.h <<'ZYNH_EOF'
+          // ZynEngine.h - a tiny wrapper around the ZynAddSubFX sound engine.
+          // It includes NO engine headers, so JUCE code can use it without name clashes.
+          #pragma once
+
+          // Tiny diary file, so we can see how far start-up got (and why it died).
+          void zynLogInit (const char* path);
+          void zynLog (const char* message);
+
+          class ZynEngine
+          {
+          public:
+              ZynEngine (int sampleRate, int bufferSize);
+              ~ZynEngine();
+
+              // Make n samples of stereo sound.
+              void render (float* left, float* right, int numSamples);
+
+              // Send one raw MIDI message (status byte + data bytes).
+              void midi (const unsigned char* data, int numBytes);
+
+          private:
+              struct Impl;
+              Impl* impl;
+
+              ZynEngine (const ZynEngine&) = delete;
+              ZynEngine& operator= (const ZynEngine&) = delete;
+          };
+          ZYNH_EOF
+          cat > ZynEngine.cpp <<'ZYNCPP_EOF'
+          // ZynEngine.cpp - starts the ZynAddSubFX engine inside our own program.
+          // Pattern copied from src/Plugin/ZynAddSubFX/ZynAddSubFX.cpp (the DPF plugin).
+          #include "ZynEngine.h"
+
+          #include "Misc/Master.h"
+          #include "Misc/Part.h"
+          #include "Misc/MiddleWare.h"
+          #include "Misc/Config.h"
+          #include "Misc/Util.h"
+          #include "globals.h"
+
+          #include <atomic>
+          #include <chrono>
           #include <cstdio>
+          #include <cstring>
+          #include <ctime>
+          #include <thread>
+          #include <utility>
+
+          // ---- diary file ----
+          static char g_logPath[1024] = "zynnm-j0-log.txt";
+
+          void zynLogInit (const char* path)
+          {
+              std::snprintf (g_logPath, sizeof (g_logPath), "%s", path);
+              if (FILE* f = std::fopen (g_logPath, "w")) std::fclose (f);
+          }
+
+          void zynLog (const char* message)
+          {
+              if (FILE* f = std::fopen (g_logPath, "a"))
+              {
+                  std::fprintf (f, "%s\n", message);
+                  std::fflush (f);
+                  std::fclose (f);
+              }
+          }
+
+          // The engine's Nio library (InMgr.cpp) expects the program to provide this global,
+          // exactly like the original main.cpp does.
+          zyn::MiddleWare* middleware = nullptr;
+
+          struct ZynEngine::Impl
+          {
+              zyn::Config               config;
+              zyn::SYNTH_T              synth;
+              zyn::MiddleWare*          middleware = nullptr;
+              std::atomic<zyn::Master*> master { nullptr };
+              std::atomic<bool>         running { false };
+              std::thread               worker;
+              unsigned                  sampleRate = 44100;
+
+              // The middleware may replace the Master (for example when a file is loaded).
+              static void masterChanged (void* self, zyn::Master* m)
+              {
+                  static_cast<Impl*> (self)->master.store (m);
+                  m->setMasterChangedCallback (masterChanged, self);
+              }
+          };
+
+          ZynEngine::ZynEngine (int sampleRate, int bufferSize)
+              : impl (new Impl)
+          {
+              zynLog ("ZynEngine: Config and SYNTH_T created");
+              impl->sampleRate        = (unsigned) sampleRate;
+              impl->synth.samplerate  = (unsigned) sampleRate;
+              impl->synth.buffersize  = bufferSize;
+              impl->synth.alias();
+
+              zyn::sprng ((zyn::prng_t) std::time (nullptr));
+
+              // No UDP port is opened (patched out of MiddleWare.cpp), so no firewall prompt.
+              zynLog ("ZynEngine: creating MiddleWare");
+              impl->middleware = new zyn::MiddleWare (std::move (impl->synth), &impl->config);
+              zynLog ("ZynEngine: MiddleWare created");
+              ::middleware = impl->middleware;
+              Impl::masterChanged (impl, impl->middleware->spawnMaster());
+              zynLog ("ZynEngine: Master created");
+
+              impl->running = true;
+              zynLog ("ZynEngine: starting middleware thread");
+              impl->worker  = std::thread ([this]
+              {
+                  while (impl->running)
+                  {
+                      try { impl->middleware->tick(); } catch (...) {}
+                      std::this_thread::sleep_for (std::chrono::milliseconds (1));
+                  }
+              });
+          }
+
+          ZynEngine::~ZynEngine()
+          {
+              impl->running = false;
+              if (impl->worker.joinable())
+                  impl->worker.join();
+
+              impl->master.store (nullptr);
+              ::middleware = nullptr;
+              delete impl->middleware;
+              delete impl;
+          }
+
+          void ZynEngine::render (float* left, float* right, int numSamples)
+          {
+              static bool firstRender = true;
+              if (firstRender) { firstRender = false; zynLog ("ZynEngine: first render call"); }
+
+              zyn::Master* m = impl->master.load();
+
+              if (m == nullptr)
+              {
+                  std::memset (left,  0, sizeof (float) * (size_t) numSamples);
+                  std::memset (right, 0, sizeof (float) * (size_t) numSamples);
+                  return;
+              }
+
+              m->GetAudioOutSamples ((size_t) numSamples, impl->sampleRate, left, right);
+          }
+
+          void ZynEngine::midi (const unsigned char* d, int size)
+          {
+              zyn::Master* m = impl->master.load();
+              if (m == nullptr || size < 1 || d[0] < 0x80 || d[0] >= 0xF0)
+                  return;
+
+              const unsigned status  = d[0] & 0xF0;
+              const char     channel = (char) (d[0] & 0x0F);
+              const int      d1      = size > 1 ? d[1] : 0;
+              const int      d2      = size > 2 ? d[2] : 0;
+
+              switch (status)
+              {
+                  case 0x80: m->noteOff (channel, (char) d1); break;
+                  case 0x90: m->noteOn  (channel, (char) d1, (char) d2); break;
+                  case 0xA0: m->polyphonicAftertouch (channel, (char) d1, (char) d2); break;
+                  case 0xB0: m->setController (channel, d1, d2); break;
+                  case 0xC0:
+                      for (int i = 0; i < NUM_MIDI_PARTS; ++i)
+                          if (m->part[i]->Prcvchn == channel)
+                              impl->middleware->pendingSetProgram (i, d1);
+                      break;
+                  case 0xE0: m->setController (channel, zyn::C_pitchwheel, ((d2 << 7) | d1) - 8192); break;
+                  default: break;
+              }
+          }
+          ZYNCPP_EOF
+          cat > Main.cpp <<'MAIN_EOF'
+          // Main.cpp - ZYNNM XT JUCE J0: an empty JUCE window that runs the ZynAddSubFX engine.
+          // Goal of J0: prove JUCE 6.0.8 + the engine build together (32-bit MinGW) and make sound.
+          #include <JuceHeader.h>
+          #include <vector>
+          #include "ZynEngine.h"
+          #include <csignal>
           #include <cstdlib>
           #include <exception>
-          #include <functional>
 
           //==============================================================================
-          // The engine is not mapped in U0. When it is (U1), set this to true: editing and saving get disabled.
-          static const bool engineMapped = false;
-
-          //==============================================================================
-          // Diary (zynnm-early-log.txt next to the exe). The file is created by Early.cpp before JUCE starts.
-          extern "C" void zynEarlyLog (const char* message);
-
-          static void diary (const char* message)
-          {
-              zynEarlyLog (message);
-          }
-
-          static struct MainStaticMarker
-          {
-              MainStaticMarker() { diary ("ctor: Main.cpp static initialisers are running"); }
-          } g_mainStaticMarker;
-
+          // If the program dies, write the reason into the diary file first.
           static void onSignal (int sig)
           {
               switch (sig)
               {
-                  case SIGSEGV: diary ("CRASH: SIGSEGV (access violation / bad memory)"); break;
-                  case SIGILL:  diary ("CRASH: SIGILL (illegal CPU instruction)"); break;
-                  case SIGFPE:  diary ("CRASH: SIGFPE (arithmetic error)"); break;
-                  case SIGABRT: diary ("CRASH: SIGABRT (abort was called)"); break;
-                  default:      diary ("CRASH: unknown signal"); break;
+                  case SIGSEGV: zynLog ("CRASH: SIGSEGV (access violation / bad memory)"); break;
+                  case SIGILL:  zynLog ("CRASH: SIGILL (illegal CPU instruction - the build uses an instruction this CPU lacks)"); break;
+                  case SIGFPE:  zynLog ("CRASH: SIGFPE (arithmetic error)"); break;
+                  case SIGABRT: zynLog ("CRASH: SIGABRT (abort was called)"); break;
+                  default:      zynLog ("CRASH: unknown signal"); break;
               }
               std::_Exit (1);
           }
 
           static void onTerminate()
           {
-              diary ("CRASH: std::terminate (an exception was thrown and nobody caught it)");
+              zynLog ("CRASH: std::terminate (an exception was thrown and nobody caught it)");
               std::_Exit (1);
           }
 
           //==============================================================================
-          namespace Pal
-          {
-              const juce::Colour bg    (0xff0b1020);
-              const juce::Colour panel (0xff18233a);
-              const juce::Colour panel2(0xff22314d);
-              const juce::Colour line  (0xff3a5078);
-              const juce::Colour text  (0xffdbe6f5);
-              const juce::Colour dim   (0xff8da2c2);
-              const juce::Colour green (0xff1fd18a);
-              const juce::Colour dark  (0xff0a0f1a);
-          }
-
-          enum class Kind { group, label, dial, slider, check, choice, counter, button, value, graph, keyboard, meter, list, subpanel, custom };
-
-          static Kind kindFromString (const juce::String& s)
-          {
-              if (s == "group")    return Kind::group;
-              if (s == "label")    return Kind::label;
-              if (s == "dial")     return Kind::dial;
-              if (s == "slider")   return Kind::slider;
-              if (s == "check")    return Kind::check;
-              if (s == "choice")   return Kind::choice;
-              if (s == "counter")  return Kind::counter;
-              if (s == "button")   return Kind::button;
-              if (s == "value")    return Kind::value;
-              if (s == "graph")    return Kind::graph;
-              if (s == "keyboard") return Kind::keyboard;
-              if (s == "meter")    return Kind::meter;
-              if (s == "list")     return Kind::list;
-              if (s == "subpanel") return Kind::subpanel;
-              return Kind::custom;
-          }
-
-          struct EditContext
-          {
-              bool             editMode = false;
-              float            zoom     = 1.0f;
-              juce::Component* selected = nullptr;
-              std::function<void (juce::Component*)> onSelect;
-              std::function<void()>                  onChanged;
-          };
-
-          //==============================================================================
-          // One control or section from the map. Sections (groups) contain their children.
-          class WidgetBox : public juce::Component
+          // A very small piano keyboard (mouse + computer keys A W S E D F T G Y H U J K)
+          class MiniKeyboard : public juce::Component
           {
           public:
-              WidgetBox (const juce::var& d, EditContext& c) : data (d), ctx (c)
+              explicit MiniKeyboard (juce::MidiKeyboardState& s) : state (s)
               {
-                  kind     = kindFromString (data["kind"].toString());
-                  label    = data["label"].toString().replace ("&", "");
-                  osc      = data["osc"].toString();
-                  cls      = data["cls"].toString();
-                  fltkName = data["fltk"].toString();
-
-                  const float z = ctx.zoom;
-                  setBounds (juce::roundToInt ((int) data["x"] * z),
-                             juce::roundToInt ((int) data["y"] * z),
-                             juce::jmax (3, juce::roundToInt ((int) data["w"] * z)),
-                             juce::jmax (3, juce::roundToInt ((int) data["h"] * z)) + padPx());
-
-                  if (auto* arr = data["children"].getArray())
-                      for (auto& k : *arr)
-                      {
-                          auto* child = new WidgetBox (k, ctx);
-                          kids.add (child);
-                          addAndMakeVisible (child);
-                      }
-              }
-
-              juce::String describe() const
-              {
-                  return juce::String (data["kind"].toString()) + "  \"" + label + "\"  engine path: "
-                         + (osc.isNotEmpty() ? osc : juce::String ("-"))
-                         + "   x=" + juce::String ((int) data["x"]) + " y=" + juce::String ((int) data["y"])
-                         + " w=" + juce::String ((int) data["w"]) + " h=" + juce::String ((int) data["h"]);
-              }
-
-              void nudge (int dx, int dy)
-              {
-                  setTopLeftPosition (getX() + dx, getY() + dy);
-                  writeBack();
-                  ctx.onChanged();
+                  setWantsKeyboardFocus (true);
               }
 
               void paint (juce::Graphics& g) override
               {
-                  auto full = getLocalBounds().toFloat();
-                  auto b    = full.withTrimmedBottom ((float) padPx());
-                  const float fh = juce::jlimit (7.0f, 16.0f, 10.5f * ctx.zoom);
-                  g.setFont (fh);
+                  g.fillAll (juce::Colour (0xff10141c));
+                  const float ww = whiteWidth();
+                  const float h  = (float) getHeight();
 
-                  switch (kind)
+                  for (int i = 0; i < numWhite; ++i)
                   {
-                      case Kind::group:
-                      {
-                          g.setColour (Pal::panel.withAlpha (0.55f));
-                          g.fillRoundedRectangle (b.reduced (0.5f), 3.0f);
-                          g.setColour (Pal::line);
-                          g.drawRoundedRectangle (b.reduced (0.5f), 3.0f, 1.0f);
-                          if (label.isNotEmpty())
-                          {
-                              g.setColour (Pal::dim);
-                              g.drawText (label, b.reduced (4.0f, 1.0f).withHeight (fh + 3.0f), juce::Justification::centredLeft, true);
-                          }
-                          break;
-                      }
-                      case Kind::label:
-                          g.setColour (Pal::text.withAlpha (0.9f));
-                          g.drawText (label, b, juce::Justification::centred, true);
-                          break;
-
-                      case Kind::dial:
-                      {
-                          const float d = juce::jmin (b.getWidth(), b.getHeight());
-                          auto c = b.withSizeKeepingCentre (d, d).reduced (1.5f);
-                          g.setColour (Pal::panel2);
-                          g.fillEllipse (c);
-                          g.setColour (Pal::line);
-                          g.drawEllipse (c, 1.0f);
-                          auto centre = c.getCentre();
-                          g.setColour (Pal::green);
-                          g.drawLine (juce::Line<float> (centre, centre.getPointOnCircumference (c.getWidth() * 0.42f, 0.7f)), 1.6f);
-                          if (padPx() > 0)
-                          {
-                              g.setColour (Pal::dim);
-                              auto lr = full.removeFromBottom ((float) padPx());
-                              g.drawText (label, lr, juce::Justification::centred, false);
-                          }
-                          break;
-                      }
-                      case Kind::slider:
-                      {
-                          const bool horiz = b.getWidth() >= b.getHeight();
-                          auto track = horiz ? b.withSizeKeepingCentre (b.getWidth(), juce::jmin (6.0f * ctx.zoom, b.getHeight()))
-                                             : b.withSizeKeepingCentre (juce::jmin (6.0f * ctx.zoom, b.getWidth()), b.getHeight());
-                          g.setColour (Pal::dark);
-                          g.fillRoundedRectangle (track, 2.0f);
-                          g.setColour (Pal::green.withAlpha (0.8f));
-                          g.fillRoundedRectangle (horiz ? track.withWidth (track.getWidth() * 0.6f)
-                                                        : track.withTop (track.getY() + track.getHeight() * 0.4f), 2.0f);
-                          break;
-                      }
-                      case Kind::check:
-                      {
-                          const float sq = juce::jmin (b.getHeight(), 11.0f * ctx.zoom);
-                          juce::Rectangle<float> box (b.getX() + 1.0f, b.getCentreY() - sq * 0.5f, sq, sq);
-                          g.setColour (Pal::dark);
-                          g.fillRect (box);
-                          g.setColour (Pal::line);
-                          g.drawRect (box, 1.0f);
-                          g.setColour (Pal::text);
-                          g.drawText (label, b.withTrimmedLeft (sq + 4.0f), juce::Justification::centredLeft, true);
-                          break;
-                      }
-                      case Kind::choice:
-                      {
-                          g.setColour (Pal::dark);
-                          g.fillRoundedRectangle (b.reduced (0.5f), 2.0f);
-                          g.setColour (Pal::line);
-                          g.drawRoundedRectangle (b.reduced (0.5f), 2.0f, 1.0f);
-                          g.setColour (Pal::text);
-                          g.drawText (label.isNotEmpty() ? label : shortOsc(), b.reduced (4.0f, 0.0f).withTrimmedRight (10.0f * ctx.zoom),
-                                      juce::Justification::centredLeft, true);
-                          juce::Path t;
-                          const float tx = b.getRight() - 9.0f * ctx.zoom, ty = b.getCentreY() - 2.0f * ctx.zoom, s = 6.0f * ctx.zoom;
-                          t.addTriangle (tx, ty, tx + s, ty, tx + s * 0.5f, ty + s * 0.6f);
-                          g.setColour (Pal::dim);
-                          g.fillPath (t);
-                          break;
-                      }
-                      case Kind::counter:
-                          g.setColour (Pal::dark);
-                          g.fillRoundedRectangle (b.reduced (0.5f), 2.0f);
-                          g.setColour (Pal::line);
-                          g.drawRoundedRectangle (b.reduced (0.5f), 2.0f, 1.0f);
-                          g.setColour (Pal::text);
-                          g.drawText ("<   0   >", b, juce::Justification::centred, false);
-                          break;
-
-                      case Kind::button:
-                          g.setColour (Pal::panel2);
-                          g.fillRoundedRectangle (b.reduced (0.5f), 2.0f);
-                          g.setColour (Pal::line);
-                          g.drawRoundedRectangle (b.reduced (0.5f), 2.0f, 1.0f);
-                          g.setColour (Pal::text);
-                          g.drawText (label.isNotEmpty() ? label : shortOsc(), b, juce::Justification::centred, true);
-                          break;
-
-                      case Kind::value:
-                          g.setColour (Pal::dark);
-                          g.fillRect (b);
-                          g.setColour (Pal::line);
-                          g.drawRect (b, 1.0f);
-                          g.setColour (Pal::dim);
-                          g.drawText ("0", b.reduced (3.0f, 0.0f), juce::Justification::centredRight, false);
-                          break;
-
-                      case Kind::graph:
-                      case Kind::list:
-                      {
-                          g.setColour (Pal::dark);
-                          g.fillRect (b);
-                          g.setColour (Pal::line.withAlpha (0.5f));
-                          for (int i = 1; i < 10; ++i)
-                              g.drawHorizontalLine ((int) (b.getY() + b.getHeight() * (float) i / 10.0f), b.getX(), b.getRight());
-                          if (kind == Kind::graph)
-                              for (int i = 1; i < 10; ++i)
-                                  g.drawVerticalLine ((int) (b.getX() + b.getWidth() * (float) i / 10.0f), b.getY(), b.getBottom());
-                          g.setColour (Pal::line);
-                          g.drawRect (b, 1.0f);
-                          g.setColour (Pal::green.withAlpha (0.9f));
-                          g.drawText (cls.isNotEmpty() ? cls : fltkName, b, juce::Justification::centred, true);
-                          break;
-                      }
-                      case Kind::keyboard:
-                      {
-                          const int whites = juce::jmax (4, (int) (b.getWidth() / (10.0f * ctx.zoom)));
-                          const float ww = b.getWidth() / (float) whites;
-                          for (int i = 0; i < whites; ++i)
-                          {
-                              g.setColour (juce::Colours::white);
-                              g.fillRect (b.getX() + i * ww + 0.5f, b.getY(), ww - 1.0f, b.getHeight());
-                          }
-                          g.setColour (juce::Colours::black);
-                          for (int i = 0; i < whites; ++i)
-                              if (i % 7 != 2 && i % 7 != 6)
-                                  g.fillRect (b.getX() + (i + 1) * ww - ww * 0.3f, b.getY(), ww * 0.6f, b.getHeight() * 0.6f);
-                          break;
-                      }
-                      case Kind::meter:
-                          g.setColour (Pal::dark);
-                          g.fillRect (b);
-                          g.setColour (Pal::green);
-                          g.fillRect (b.reduced (1.0f).withWidth ((b.getWidth() - 2.0f) * 0.7f));
-                          break;
-
-                      case Kind::subpanel:
-                          g.setColour (Pal::line);
-                          g.drawRect (b, 1.0f);
-                          g.setColour (Pal::dim);
-                          g.drawText ("[" + cls + "]", b, juce::Justification::centred, true);
-                          break;
-
-                      case Kind::custom:
-                      default:
-                          g.setColour (Pal::line);
-                          g.drawRect (b, 1.0f);
-                          g.setColour (Pal::dim);
-                          g.drawText (fltkName, b, juce::Justification::centred, true);
-                          break;
-                  }
-              }
-
-              // outlines and the resize handle are drawn above the children
-              void paintOverChildren (juce::Graphics& g) override
-              {
-                  if (! ctx.editMode) return;
-                  auto r = getLocalBounds().toFloat();
-
-                  if (kind != Kind::group)
-                  {
-                      g.setColour (Pal::green.withAlpha (0.20f));
-                      g.drawRect (r, 1.0f);
+                      const int note = whiteNote (i);
+                      g.setColour (state.isNoteOn (1, note) ? juce::Colour (0xff1fd18a) : juce::Colours::white);
+                      g.fillRect (i * ww + 1.0f, 0.0f, ww - 2.0f, h);
                   }
 
-                  if (ctx.selected == this)
+                  for (int i = 0; i < numWhite; ++i)
                   {
-                      g.setColour (juce::Colours::yellow);
-                      g.drawRect (r, 2.0f);
-                      g.fillRect (r.getRight() - 8.0f, r.getBottom() - 8.0f, 8.0f, 8.0f);
+                      const int pc = whiteNote (i) % 12;
+                      if (pc == 0 || pc == 2 || pc == 5 || pc == 7 || pc == 9)   // C D F G A have a black key after them
+                      {
+                          const int note = whiteNote (i) + 1;
+                          g.setColour (state.isNoteOn (1, note) ? juce::Colour (0xff1fd18a) : juce::Colours::black);
+                          g.fillRect ((i + 1) * ww - ww * 0.3f, 0.0f, ww * 0.6f, h * 0.62f);
+                      }
                   }
               }
 
               void mouseDown (const juce::MouseEvent& e) override
               {
-                  if (! ctx.editMode) return;
-                  ctx.onSelect (this);
-                  resizing    = (e.x > getWidth() - 10 && e.y > getHeight() - 10);
-                  startBounds = getBounds();
-                  if (auto* p = getParentComponent())
-                      grab = e.getEventRelativeTo (p).position;
-              }
-
-              void mouseDrag (const juce::MouseEvent& e) override
-              {
-                  if (! ctx.editMode) return;
-                  auto* p = getParentComponent();
-                  if (p == nullptr) return;
-
-                  const auto d = (e.getEventRelativeTo (p).position - grab).roundToInt();
-
-                  if (resizing)
-                      setSize (juce::jmax (4, startBounds.getWidth() + d.x), juce::jmax (4, startBounds.getHeight() + d.y));
-                  else
-                      setTopLeftPosition (startBounds.getX() + d.x, startBounds.getY() + d.y);
+                  grabKeyboardFocus();
+                  pressed = noteAt (e.position);
+                  if (pressed >= 0) state.noteOn (1, pressed, 0.8f);
+                  repaint();
               }
 
               void mouseUp (const juce::MouseEvent&) override
               {
-                  if (ctx.editMode && getBounds() != startBounds)
-                  {
-                      writeBack();
-                      ctx.onChanged();
-                  }
+                  if (pressed >= 0) state.noteOff (1, pressed, 0.0f);
+                  pressed = -1;
+                  repaint();
               }
+
+              bool keyStateChanged (bool) override
+              {
+                  static const char keys[] = "awsedftgyhujk";
+                  bool changed = false;
+
+                  for (int i = 0; i < 13; ++i)
+                  {
+                      const bool down = juce::KeyPress::isKeyCurrentlyDown ((int) keys[i]);
+
+                      if (down && ! held[i])       { held[i] = true;  state.noteOn  (1, 60 + i, 0.8f); changed = true; }
+                      else if (! down && held[i])  { held[i] = false; state.noteOff (1, 60 + i, 0.0f); changed = true; }
+                  }
+
+                  if (changed) repaint();
+                  return changed;
+              }
+
+              bool keyPressed (const juce::KeyPress&) override { return false; }
 
           private:
-              juce::var                  data;
-              EditContext&               ctx;
-              Kind                       kind = Kind::custom;
-              juce::String               label, osc, cls, fltkName;
-              juce::OwnedArray<WidgetBox> kids;
-              bool                       resizing = false;
-              juce::Rectangle<int>       startBounds;
-              juce::Point<float>         grab;
+              static constexpr int numWhite = 28;                    // C3 .. B6
+              juce::MidiKeyboardState& state;
+              int  pressed = -1;
+              bool held[13] = {};
 
-              int padPx() const
+              float whiteWidth() const { return (float) getWidth() / (float) numWhite; }
+
+              static int whiteNote (int index)
               {
-                  return (kind == Kind::dial && label.isNotEmpty()) ? juce::roundToInt (11.0f * ctx.zoom) : 0;
+                  static const int offsets[7] = { 0, 2, 4, 5, 7, 9, 11 };
+                  return 48 + (index / 7) * 12 + offsets[index % 7];
               }
 
-              juce::String shortOsc() const
+              int noteAt (juce::Point<float> p) const
               {
-                  auto s = osc.fromLastOccurrenceOf ("/", false, false);
-                  return s.isNotEmpty() ? s : osc;
-              }
+                  const float ww = whiteWidth();
+                  const int   wi = juce::jlimit (0, numWhite - 1, (int) (p.x / ww));
 
-              void writeBack()
-              {
-                  if (auto* o = data.getDynamicObject())
+                  // black keys sit on top of the upper 62% of the keyboard
+                  if (p.y < (float) getHeight() * 0.62f)
                   {
-                      const float z = ctx.zoom;
-                      o->setProperty ("x", juce::roundToInt ((float) getX() / z));
-                      o->setProperty ("y", juce::roundToInt ((float) getY() / z));
-                      o->setProperty ("w", juce::roundToInt ((float) getWidth() / z));
-                      o->setProperty ("h", juce::roundToInt ((float) (getHeight() - padPx()) / z));
-                  }
-              }
-          };
-
-          //==============================================================================
-          // One original ZynAddSubFX window, drawn as a page.
-          class LayoutPage : public juce::Component
-          {
-          public:
-              LayoutPage (const juce::var& pageVar, EditContext& c) : ctx (c)
-              {
-                  setWantsKeyboardFocus (true);
-                  const float z = ctx.zoom;
-                  setSize (juce::jmax (50, juce::roundToInt ((int) pageVar["w"] * z)),
-                           juce::jmax (50, juce::roundToInt ((int) pageVar["h"] * z)));
-
-                  if (auto* arr = pageVar["widgets"].getArray())
-                      for (auto& w : *arr)
+                      for (int i = 0; i < numWhite; ++i)
                       {
-                          auto* b = new WidgetBox (w, ctx);
-                          boxes.add (b);
-                          addAndMakeVisible (b);
+                          const int pc = whiteNote (i) % 12;
+                          if (pc == 0 || pc == 2 || pc == 5 || pc == 7 || pc == 9)
+                          {
+                              const float x0 = (i + 1) * ww - ww * 0.3f;
+                              if (p.x >= x0 && p.x < x0 + ww * 0.6f)
+                                  return whiteNote (i) + 1;
+                          }
                       }
+                  }
+                  return whiteNote (wi);
               }
-
-              void paint (juce::Graphics& g) override
-              {
-                  g.fillAll (Pal::panel);
-                  g.setColour (Pal::line);
-                  g.drawRect (getLocalBounds(), 1);
-              }
-
-              bool keyPressed (const juce::KeyPress& k) override
-              {
-                  auto* wb = dynamic_cast<WidgetBox*> (ctx.selected);
-                  if (! ctx.editMode || wb == nullptr) return false;
-
-                  const int step = k.getModifiers().isShiftDown() ? 10 : 1;
-                  if (k.isKeyCode (juce::KeyPress::leftKey))  { wb->nudge (-step, 0); return true; }
-                  if (k.isKeyCode (juce::KeyPress::rightKey)) { wb->nudge ( step, 0); return true; }
-                  if (k.isKeyCode (juce::KeyPress::upKey))    { wb->nudge (0, -step); return true; }
-                  if (k.isKeyCode (juce::KeyPress::downKey))  { wb->nudge (0,  step); return true; }
-                  return false;
-              }
-
-          private:
-              EditContext&                ctx;
-              juce::OwnedArray<WidgetBox> boxes;
           };
 
           //==============================================================================
-          class MainComponent : public juce::Component
+          class MainComponent : public juce::Component,
+                                public juce::AudioIODeviceCallback
           {
           public:
-              MainComponent()
+              MainComponent() : keyboard (keyState)
               {
-                  diary ("MainComponent: constructor start");
+                  zynLog ("MainComponent: constructor start");
+                  addAndMakeVisible (status);
+                  addAndMakeVisible (keyboard);
+                  status.setJustificationType (juce::Justification::centred);
+                  status.setColour (juce::Label::textColourId, juce::Colour (0xff1fd18a));
+                  setSize (900, 300);
 
-                  for (auto* c : std::initializer_list<juce::Component*> { &pageBox, &zoomBox, &editToggle, &saveBtn, &parentBtn,
-                                                                            &reloadBtn, &originalBtn, &status, &viewport })
-                      addAndMakeVisible (c);
+                  const juce::String err = deviceManager.initialiseWithDefaultDevices (0, 2);
 
-                  zoomBox.addItem ("50%", 1);  zoomBox.addItem ("75%", 2);  zoomBox.addItem ("100%", 3);
-                  zoomBox.addItem ("150%", 4); zoomBox.addItem ("200%", 5);
-                  zoomBox.setSelectedId (3, juce::dontSendNotification);
+                  double sampleRate = 44100.0;
+                  if (auto* dev = deviceManager.getCurrentAudioDevice())
+                      sampleRate = dev->getCurrentSampleRate();
 
-                  editToggle.setButtonText ("Edit mode");
-                  saveBtn.setButtonText ("Save layout");
-                  parentBtn.setButtonText ("Select parent");
-                  reloadBtn.setButtonText ("Reload");
-                  originalBtn.setButtonText ("Original");
-                  status.setColour (juce::Label::textColourId, Pal::green);
-                  status.setFont (juce::Font (13.0f));
+                  zynLog ((juce::String ("MainComponent: audio device ready, sample rate ") + juce::String (sampleRate)
+                           + (err.isNotEmpty() ? juce::String (", AUDIO ERROR: ") + err : juce::String())).toRawUTF8());
+                  zynLog ("MainComponent: creating engine");
 
-                  if (engineMapped)
-                  {
-                      editToggle.setEnabled (false);
-                      saveBtn.setEnabled (false);
-                      parentBtn.setEnabled (false);
-                  }
+                  try { engine.reset (new ZynEngine ((int) sampleRate, 128)); }
+                  catch (const std::exception& e) { zynLog ((juce::String ("MainComponent: ENGINE EXCEPTION: ") + e.what()).toRawUTF8()); }
+                  catch (...)                     { zynLog ("MainComponent: ENGINE UNKNOWN EXCEPTION"); }
 
-                  pageBox.onChange   = [this] { showPage(); };
-                  zoomBox.onChange   = [this]
-                  {
-                      static const float zooms[] = { 0.5f, 0.75f, 1.0f, 1.5f, 2.0f };
-                      ctx.zoom = zooms[juce::jlimit (0, 4, zoomBox.getSelectedId() - 1)];
-                      showPage();
-                  };
-                  editToggle.onClick = [this]
-                  {
-                      ctx.editMode = editToggle.getToggleState();
-                      if (page) page->repaint();
-                      updateStatus();
-                  };
-                  saveBtn.onClick     = [this] { saveLayout(); };
-                  parentBtn.onClick   = [this] { selectParent(); };
-                  reloadBtn.onClick   = [this] { loadLayout (false); };
-                  originalBtn.onClick = [this] { loadLayout (true); };
+                  zynLog (engine ? "MainComponent: engine created" : "MainComponent: engine NOT created");
+                  collector.reset (sampleRate);
+                  keyState.addListener (&collector);
 
-                  ctx.onSelect = [this] (juce::Component* c)
-                  {
-                      if (ctx.selected != nullptr) ctx.selected->repaint();
-                      ctx.selected = c;
-                      if (c != nullptr) c->repaint();
-                      if (page) page->grabKeyboardFocus();
-                      updateStatus();
-                  };
-                  ctx.onChanged = [this] { dirty = true; updateStatus(); };
+                  for (auto& d : juce::MidiInput::getAvailableDevices())
+                      deviceManager.setMidiInputDeviceEnabled (d.identifier, true);
 
-                  setSize (1100, 760);
-                  loadLayout (false);
-                  diary ("MainComponent: constructor finished");
+                  deviceManager.addMidiInputDeviceCallback ({}, &collector);
+                  deviceManager.addAudioCallback (this);
+                  zynLog ("MainComponent: audio callback added, constructor finished");
+
+                  status.setText ("ZYNNM XT JUCE J0  -  engine running at " + juce::String (sampleRate)
+                                  + " Hz.  Click the keys or press A W S E D F T G Y H U J K."
+                                  + (err.isNotEmpty() ? "  Audio problem: " + err : juce::String()),
+                                  juce::dontSendNotification);
               }
 
               ~MainComponent() override
               {
-                  diary ("MainComponent: destructor");
-                  viewport.setViewedComponent (nullptr);
+                  zynLog ("MainComponent: destructor");
+                  deviceManager.removeAudioCallback (this);
+                  deviceManager.removeMidiInputDeviceCallback ({}, &collector);
+                  keyState.removeListener (&collector);
+                  engine.reset();
               }
-
-              void paint (juce::Graphics& g) override { g.fillAll (Pal::bg); }
 
               void resized() override
               {
-                  auto r   = getLocalBounds();
-                  auto bar = r.removeFromTop (36).reduced (4);
+                  auto r = getLocalBounds();
+                  status.setBounds (r.removeFromTop (60));
+                  keyboard.setBounds (r.reduced (8));
+              }
 
-                  pageBox.setBounds     (bar.removeFromLeft (380));  bar.removeFromLeft (6);
-                  zoomBox.setBounds     (bar.removeFromLeft (80));   bar.removeFromLeft (10);
-                  editToggle.setBounds  (bar.removeFromLeft (100));  bar.removeFromLeft (4);
-                  parentBtn.setBounds   (bar.removeFromLeft (110));  bar.removeFromLeft (4);
-                  saveBtn.setBounds     (bar.removeFromLeft (100));  bar.removeFromLeft (4);
-                  reloadBtn.setBounds   (bar.removeFromLeft (70));   bar.removeFromLeft (4);
-                  originalBtn.setBounds (bar.removeFromLeft (80));
+              void paint (juce::Graphics& g) override { g.fillAll (juce::Colour (0xff0b1020)); }
 
-                  status.setBounds   (r.removeFromBottom (26));
-                  viewport.setBounds (r);
+              // ---- audio ----
+              void audioDeviceAboutToStart (juce::AudioIODevice* device) override
+              {
+                  collector.reset (device->getCurrentSampleRate());
+              }
+
+              void audioDeviceStopped() override {}
+
+              void audioDeviceIOCallback (const float**, int, float** out, int numOut, int numSamples) override
+              {
+                  if (! loggedFirstCallback) { loggedFirstCallback = true; zynLog ("audio callback: first call"); }
+
+                  for (int c = 0; c < numOut; ++c)
+                      juce::FloatVectorOperations::clear (out[c], numSamples);
+
+                  if (! engine || numOut < 1)
+                      return;
+
+                  if ((int) scratch.size() < numSamples) scratch.resize ((size_t) numSamples);
+
+                  float* l = out[0];
+                  float* r = numOut > 1 ? out[1] : scratch.data();
+
+                  juce::MidiBuffer midi;
+                  collector.removeNextBlockOfMessages (midi, numSamples);
+
+                  int pos = 0;
+                  for (const auto metadata : midi)
+                  {
+                      const int t = juce::jlimit (0, numSamples, metadata.samplePosition);
+                      if (t > pos)
+                      {
+                          engine->render (l + pos, r + pos, t - pos);
+                          pos = t;
+                      }
+                      engine->midi (metadata.data, metadata.numBytes);
+                  }
+
+                  if (numSamples > pos)
+                      engine->render (l + pos, r + pos, numSamples - pos);
               }
 
           private:
-              juce::var            root;
-              EditContext          ctx;
-              bool                 dirty = false;
-              juce::String         loadedFrom;
-
-              juce::ComboBox       pageBox, zoomBox;
-              juce::ToggleButton   editToggle;
-              juce::TextButton     saveBtn, parentBtn, reloadBtn, originalBtn;
-              juce::Label          status;
-              juce::Viewport       viewport;
-              std::unique_ptr<LayoutPage> page;
-
-              static juce::File exeDir()
-              {
-                  return juce::File::getSpecialLocation (juce::File::currentExecutableFile).getParentDirectory();
-              }
-
-              void loadLayout (bool forceOriginal)
-              {
-                  auto edited = exeDir().getChildFile ("layout-edited.json");
-                  auto orig   = exeDir().getChildFile ("layout.json");
-                  auto f      = (! forceOriginal && edited.existsAsFile()) ? edited : orig;
-
-                  if (! f.existsAsFile())
-                  {
-                      status.setText ("layout.json was not found next to the exe.", juce::dontSendNotification);
-                      return;
-                  }
-
-                  auto parsed = juce::JSON::parse (f);
-                  if (! parsed.isObject() || parsed["pages"].getArray() == nullptr)
-                  {
-                      status.setText ("Could not read " + f.getFileName(), juce::dontSendNotification);
-                      return;
-                  }
-
-                  root       = parsed;
-                  loadedFrom = f.getFileName();
-                  dirty      = false;
-                  ctx.selected = nullptr;
-
-                  pageBox.clear (juce::dontSendNotification);
-                  int id = 1;
-                  for (auto& p : *root["pages"].getArray())
-                      pageBox.addItem (p["class"].toString() + " / " + p["title"].toString()
-                                       + "  (" + p["w"].toString() + "x" + p["h"].toString() + ")", id++);
-
-                  pageBox.setSelectedId (1, juce::dontSendNotification);
-                  diary (("layout loaded: " + loadedFrom + ", pages: " + juce::String (id - 1)).toRawUTF8());
-                  showPage();
-              }
-
-              void showPage()
-              {
-                  viewport.setViewedComponent (nullptr);
-                  page.reset();
-                  ctx.selected = nullptr;
-
-                  auto* pages = root["pages"].getArray();
-                  const int idx = pageBox.getSelectedId() - 1;
-                  if (pages != nullptr && idx >= 0 && idx < pages->size())
-                  {
-                      page.reset (new LayoutPage ((*pages)[idx], ctx));
-                      viewport.setViewedComponent (page.get(), false);
-                  }
-                  updateStatus();
-              }
-
-              void selectParent()
-              {
-                  if (auto* parent = dynamic_cast<WidgetBox*> (ctx.selected != nullptr ? ctx.selected->getParentComponent() : nullptr))
-                      ctx.onSelect (parent);
-              }
-
-              void saveLayout()
-              {
-                  auto out = exeDir().getChildFile ("layout-edited.json");
-                  if (out.replaceWithText (juce::JSON::toString (root)))
-                  {
-                      dirty = false;
-                      loadedFrom = out.getFileName();
-                      status.setText ("Saved to " + out.getFullPathName(), juce::dontSendNotification);
-                  }
-                  else
-                      status.setText ("Could not save " + out.getFullPathName(), juce::dontSendNotification);
-              }
-
-              void updateStatus()
-              {
-                  juce::String s = ctx.editMode ? "EDIT MODE: drag to move, drag the corner to resize, arrow keys nudge (Shift = 10).  "
-                                                : "View mode (switch on Edit mode to rearrange).  ";
-                  if (auto* wb = dynamic_cast<WidgetBox*> (ctx.selected))
-                      s += "Selected: " + wb->describe() + "  ";
-                  s += "[" + loadedFrom + (dirty ? " - UNSAVED CHANGES" : "") + "]";
-                  status.setText (s, juce::dontSendNotification);
-              }
+              juce::AudioDeviceManager     deviceManager;
+              juce::MidiKeyboardState      keyState;
+              juce::MidiMessageCollector   collector;
+              juce::Label                  status;
+              MiniKeyboard                 keyboard;
+              std::unique_ptr<ZynEngine>   engine;
+              std::vector<float>           scratch;
+              bool                         loggedFirstCallback = false;
           };
 
           //==============================================================================
-          class MapApp : public juce::JUCEApplication
+          class ZynApp : public juce::JUCEApplication
           {
           public:
-              MapApp()            { diary ("MapApp: constructed (JUCE created the application)"); }
-              ~MapApp() override  { diary ("MapApp: destroyed"); }
-
-              const juce::String getApplicationName() override    { return "ZYNNM XT UI Map"; }
+              const juce::String getApplicationName() override    { return "ZYNNM XT JUCE J0"; }
               const juce::String getApplicationVersion() override { return "0.0.1"; }
 
-              void initialise (const juce::String& commandLine) override
+              void initialise (const juce::String&) override
               {
-                  diary (("app: initialise entered, arguments: [" + commandLine + "]").toRawUTF8());
+                  zynLogInit (juce::File::getSpecialLocation (juce::File::currentExecutableFile)
+                                  .getSiblingFile ("zynnm-j0-log.txt").getFullPathName().toRawUTF8());
+                  zynLog ("app: initialise");
 
                   std::signal (SIGSEGV, onSignal);
                   std::signal (SIGILL,  onSignal);
@@ -984,211 +569,113 @@ jobs:
                   std::signal (SIGABRT, onSignal);
                   std::set_terminate (onTerminate);
 
-                  if (commandLine.contains ("quitnow"))
-                  {
-                      diary ("app: test 'quitnow' - quitting without creating any window");
-                      quit();
-                      return;
-                  }
-
-                  if (commandLine.contains ("emptywindow"))
-                  {
-                      diary ("app: test 'emptywindow' - creating a bare window");
-                      probeWindow.reset (new juce::DocumentWindow ("ZYNNM probe window", Pal::bg, juce::DocumentWindow::allButtons));
-                      probeWindow->setUsingNativeTitleBar (true);
-                      probeWindow->centreWithSize (420, 200);
-                      probeWindow->setVisible (true);
-                      diary ("app: bare window is visible");
-                      return;
-                  }
-
                   window.reset (new MainWindow (getApplicationName()));
-                  diary ("app: window created");
+                  zynLog ("app: window created");
               }
 
               void shutdown() override
               {
-                  diary ("app: shutdown");
-                  probeWindow = nullptr;
+                  zynLog ("app: shutdown");
                   window = nullptr;
               }
-
-              void systemRequestedQuit() override { quit(); }
+              void systemRequestedQuit() override                 { quit(); }
 
               class MainWindow : public juce::DocumentWindow
               {
               public:
                   explicit MainWindow (juce::String name)
-                      : DocumentWindow (name, Pal::bg, DocumentWindow::allButtons)
+                      : DocumentWindow (name, juce::Colour (0xff0b1020), DocumentWindow::allButtons)
                   {
-                      diary ("MainWindow: constructor start");
                       setUsingNativeTitleBar (true);
-                      diary ("MainWindow: native title bar set");
-                      setResizable (true, false);
-                      diary ("MainWindow: creating content");
                       setContentOwned (new MainComponent(), true);
-                      diary ("MainWindow: content created");
                       centreWithSize (getWidth(), getHeight());
-                      diary ("MainWindow: centred, about to show");
                       setVisible (true);
-                      diary ("MainWindow: visible");
                   }
 
-                  void closeButtonPressed() override
-                  {
-                      diary ("window: close button pressed");
-                      juce::JUCEApplication::getInstance()->systemRequestedQuit();
-                  }
+                  void closeButtonPressed() override { zynLog ("window: close button pressed"); juce::JUCEApplication::getInstance()->systemRequestedQuit(); }
               };
 
           private:
-              std::unique_ptr<MainWindow>          window;
-              std::unique_ptr<juce::DocumentWindow> probeWindow;
+              std::unique_ptr<MainWindow> window;
           };
 
-          START_JUCE_APPLICATION (MapApp)
+          START_JUCE_APPLICATION (ZynApp)
           MAIN_EOF
-          cat > Early.cpp <<'EARLY_EOF'
-          // Early.cpp - runs BEFORE JUCE starts (no JUCE code in here).
-          // Writes <exe name>-early-log.txt next to the exe and records any Windows crash with its address.
-          //  - zynEntry   : the program's very first instruction (set as the entry point by the linker)
-          //  - plain ctor : a normal start-up constructor
-          //  - ctor 101   : an early-priority start-up constructor
-          #include <windows.h>
-          #include <cstdio>
-          #include <cstdlib>
-          #include <cstring>
-
-          static char g_path[MAX_PATH + 80] = "";
-
-          static void initPath()
-          {
-              if (g_path[0] != 0) return;
-
-              char exe[MAX_PATH];
-              const DWORD len = GetModuleFileNameA (NULL, exe, MAX_PATH);
-              if (len == 0 || len >= MAX_PATH) return;
-
-              char* slash = std::strrchr (exe, '\\');
-              if (slash == NULL) return;
-
-              char stem[MAX_PATH];
-              std::snprintf (stem, sizeof (stem), "%s", slash + 1);
-              char* dot = std::strrchr (stem, '.');
-              if (dot != NULL) *dot = 0;
-
-              *(slash + 1) = 0;
-              std::snprintf (g_path, sizeof (g_path), "%s%s-early-log.txt", exe, stem);
-          }
-
-          static void writeLine (const char* s)
-          {
-              initPath();
-              if (g_path[0] == 0) return;
-
-              HANDLE h = CreateFileA (g_path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
-                                      OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-              if (h == INVALID_HANDLE_VALUE) return;
-              DWORD n = 0;
-              WriteFile (h, s, (DWORD) std::strlen (s), &n, NULL);
-              WriteFile (h, "\r\n", 2, &n, NULL);
-              CloseHandle (h);
-          }
-
-          extern "C" void zynEarlyLog (const char* message) { writeLine (message); }
-
-          static LONG WINAPI onCrash (EXCEPTION_POINTERS* ep)
-          {
-              char name[MAX_PATH] = "?";
-              HMODULE mod = NULL;
-              void* addr = ep->ExceptionRecord->ExceptionAddress;
-
-              if (GetModuleHandleExA (GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                                      (LPCSTR) addr, &mod) && mod != NULL)
-                  GetModuleFileNameA (mod, name, MAX_PATH);
-
-              char buf[MAX_PATH + 200];
-              std::snprintf (buf, sizeof (buf), "CRASH (Windows exception) code=0x%08lX address=%p module=%s offset=0x%lX",
-                             (unsigned long) ep->ExceptionRecord->ExceptionCode, addr, name,
-                             (unsigned long) ((char*) addr - (char*) mod));
-              writeLine (buf);
-              return EXCEPTION_CONTINUE_SEARCH;
-          }
-
-          static void onAtExit() { writeLine ("early: atexit handlers running (the program is exiting normally)"); }
-
-          // ---- the program's first instruction ----
-          extern "C" int WinMainCRTStartup (void);
-
-          extern "C" void zynEntry (void)
-          {
-              initPath();
-              HANDLE h = CreateFileA (g_path, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-              if (h != INVALID_HANDLE_VALUE) CloseHandle (h);
-
-              writeLine ("entry: first instruction reached (before any C++ start-up code)");
-              WinMainCRTStartup();
-          }
-
-          // ---- start-up constructors ----
-          __attribute__((constructor)) static void plainCtor()
-          {
-              writeLine ("ctor: plain-priority start-up constructor ran");
-          }
-
-          __attribute__((constructor (101))) static void earlyInit()
-          {
-              SetUnhandledExceptionFilter (onCrash);
-              std::atexit (onAtExit);
-
-              char buf[200];
-              const DWORD v = GetVersion();
-              std::snprintf (buf, sizeof (buf), "ctor: priority-101 start-up constructor ran. Windows version %lu.%lu",
-                             (unsigned long) (v & 0xff), (unsigned long) ((v >> 8) & 0xff));
-              writeLine (buf);
-              writeLine (GetCommandLineA());
-          }
-          EARLY_EOF
           cat > CMakeLists.txt <<'CMAKE_EOF'
           cmake_minimum_required(VERSION 3.15)
-          project(ZynnmUiMap VERSION 0.0.1 LANGUAGES C CXX)
+          project(ZynJuceJ0 VERSION 0.0.1 LANGUAGES C CXX)
 
           set(CMAKE_CXX_STANDARD 14)
           set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-          # JUCE_DIR is passed in by the workflow (folder with JUCE 6.0.8)
+          # passed in by the workflow:
+          #   JUCE_DIR   folder with JUCE 6.0.8
+          #   ZYN_ROOT   folder zynaddsubfx-3.0.3
+          #   ZYN_BUILD  engine build folder
+          #   ZYN_LIBS   list of engine static libraries (.a)
+          #   ZYN_DEFS   compile definitions copied from the engine build
+          #   MINGW_PREFIX  e.g. C:/msys64/mingw32
           add_subdirectory("${JUCE_DIR}" juce)
 
-          juce_add_gui_app(ZynnmUiMap
-              PRODUCT_NAME "ZYNNM XT UI Map"
+          juce_add_gui_app(ZynJuceJ0
+              PRODUCT_NAME "ZYNNM XT JUCE J0"
               COMPANY_NAME "ZYNNM")
 
-          juce_generate_juce_header(ZynnmUiMap)
+          juce_generate_juce_header(ZynJuceJ0)
 
-          target_sources(ZynnmUiMap PRIVATE Main.cpp Early.cpp)
+          target_sources(ZynJuceJ0 PRIVATE Main.cpp ZynEngine.cpp)
 
-          target_compile_definitions(ZynnmUiMap PRIVATE
+          # engine headers are only visible to ZynEngine.cpp
+          set_source_files_properties(ZynEngine.cpp PROPERTIES
+              COMPILE_DEFINITIONS "${ZYN_DEFS}")
+          set_property(SOURCE ZynEngine.cpp APPEND PROPERTY INCLUDE_DIRECTORIES
+              "${ZYN_ROOT}/src" "${ZYN_BUILD}/src" "${ZYN_ROOT}/rtosc/include")
+
+          target_compile_definitions(ZynJuceJ0 PRIVATE
               JUCE_WEB_BROWSER=0
               JUCE_USE_CURL=0
               JUCE_USE_DIRECTWRITE=0
+              JUCE_USE_WINRT_MIDI=0
+              JUCE_ASIO=0
               JUCE_STRICT_REFCOUNTEDPOINTER=1)
 
-          target_link_libraries(ZynnmUiMap PRIVATE
+          target_link_libraries(ZynJuceJ0 PRIVATE
               juce::juce_gui_basics
-              ws2_32 winmm ole32 oleaut32 uuid setupapi shlwapi version imm32
+              juce::juce_audio_devices
+              -Wl,--start-group ${ZYN_LIBS} -Wl,--end-group
+              ${MINGW_PREFIX}/lib/libfftw3.a
+              ${MINGW_PREFIX}/lib/libmxml.a
+              ${MINGW_PREFIX}/lib/liblo.a
+              ${MINGW_PREFIX}/lib/libz.a
+              ws2_32 iphlpapi winmm ole32 oleaut32 uuid setupapi shlwapi version imm32
               comdlg32 gdi32 wininet rpcrt4 comctl32 user32 shell32 advapi32 kernel32
               psapi dbghelp winpthread)
 
-          target_link_options(ZynnmUiMap PRIVATE -static -static-libgcc -static-libstdc++ -mstackrealign -Wl,-e,_zynEntry)
+          target_link_options(ZynJuceJ0 PRIVATE -static -static-libgcc -static-libstdc++ -mstackrealign)
           CMAKE_EOF
       - name: Build the JUCE program
         run: |
           set +e
-          cmake -S juce-u0 -B build-juce -G Ninja -DCMAKE_BUILD_TYPE=Release \
+          ROOT=$(cygpath -m "$PWD")
+          ENG="$ROOT/zynaddsubfx-3.0.3/build-engine"
+          ZYN_LIBS=$(find "$ENG" -name '*.a' -exec cygpath -m {} \; | sort | tr '\n' ';')
+          echo "engine libraries: $ZYN_LIBS"
+          python3 - > zyn-defs.txt <<'DEFEOF'
+          import json, re
+          cc = json.load(open("zynaddsubfx-3.0.3/build-engine/compile_commands.json"))
+          cmd = next(e["command"] for e in cc if e["file"].endswith("Master.cpp"))
+          defs = [t[2:] for t in cmd.split() if re.fullmatch(r"-D[A-Za-z_0-9]+(=[A-Za-z_0-9]+)?", t)]
+          print(";".join(sorted(set(defs))))
+          DEFEOF
+          echo "engine definitions: $(cat zyn-defs.txt)"
+          cmake -S juce-j0 -B build-juce -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
             -DCMAKE_CXX_FLAGS="-include cstdint -mstackrealign -D_WIN32_WINNT=0x0601 -DWINVER=0x0601" \
             -DCMAKE_C_FLAGS="-mstackrealign -D_WIN32_WINNT=0x0601 -DWINVER=0x0601" \
-            -DJUCE_DIR=$(cygpath -m $HOME/JUCE) > juce-cmake.log 2>&1
+            -DJUCE_DIR=$(cygpath -m $HOME/JUCE) \
+            -DZYN_ROOT="$ROOT/zynaddsubfx-3.0.3" -DZYN_BUILD="$ENG" \
+            -DZYN_LIBS="$ZYN_LIBS" -DZYN_DEFS="$(cat zyn-defs.txt)" \
+            -DMINGW_PREFIX=$(cygpath -m /mingw32) > juce-cmake.log 2>&1
           CMAKE_STATUS=$?
           tail -n 25 juce-cmake.log
           if [ $CMAKE_STATUS -ne 0 ]; then echo "CMAKE FAILED"; exit 1; fi
@@ -1204,6 +691,10 @@ jobs:
         if: always()
         run: |
           mkdir -p out
+          # the real program lives in the *_artefacts folder (other .exe files are CMake test programs)
+          EXE=$(find build-juce -path '*ZynJuceJ0_artefacts*' -name '*.exe' | head -n 1)
+          echo "chosen program: $EXE"
+          echo "all exe files found:"; find build-juce -name '*.exe' -exec ls -la {} \;
           # copy every non-system DLL a file needs (and what those DLLs need) next to the exe
           copydeps() {
             local file="$1" dest="$2"
@@ -1215,40 +706,18 @@ jobs:
               fi
             done
           }
-          echo "all exe files found:"; find build-juce -name '*.exe' -exec ls -la {} \;
-          EXE=$(find build-juce -path '*artefacts*' -name '*.exe' | head -n 1)
-          if [ -n "$EXE" ]; then cp "$EXE" out/ZYNNM-XT-UI-Map-U0.exe; else echo "no JUCE exe was produced"; fi
-          for f in out/*.exe; do
-            echo "===== $f ====="; ls -la "$f"
-            objdump -p "$f" | grep "DLL Name" | tee "out/dlls-$(basename "$f" .exe).txt"
-            copydeps "$f" out
-          done
-          # one double-click launcher per test: runs it, shows the exit code and the early log
-          mkbat() {
-            local name="$1" exe="$2" args="$3" log="$4" text="$5"
-            {
-              echo '@echo off'
-              echo 'cd /d "%~dp0"'
-              echo 'if exist "'"$log"'" del "'"$log"'"'
-              echo "echo $text"
-              echo 'start /wait "" '"$exe $args"
-              echo 'echo.'
-              echo 'echo ===== exit code: %errorlevel% ====='
-              echo "echo ===== early log - $log ====="
-              echo 'type "'"$log"'"'
-              echo 'echo.'
-              echo 'pause'
-            } > "out/$name"
-            sed -i 's/$/\r/' "out/$name"
-          }
-          mkbat "run-1-map-quitnow.bat"     ZYNNM-XT-UI-Map-U0.exe  "quitnow"     "ZYNNM-XT-UI-Map-U0-early-log.txt" "Test 1: the JUCE program starts and quits at once, no window."
-          mkbat "run-2-map-emptywindow.bat" ZYNNM-XT-UI-Map-U0.exe  "emptywindow" "ZYNNM-XT-UI-Map-U0-early-log.txt" "Test 2: the JUCE program shows an empty window. Close the window to continue."
-          mkbat "run-3-map-full.bat"        ZYNNM-XT-UI-Map-U0.exe  ""            "ZYNNM-XT-UI-Map-U0-early-log.txt" "Test 3: the full map program. Close its window to continue."
-          cp -f layout.json out/ 2>/dev/null || true
-          cp -f juce-cmake.log juce-build.log out/ 2>/dev/null || true
-          ls -la out
+          if [ -n "$EXE" ]; then
+            cp "$EXE" out/ZYNNM-XT-JUCE-J0.exe
+            echo "===== chosen exe ====="; ls -la out/ZYNNM-XT-JUCE-J0.exe
+            echo "===== DLLs the exe needs (Windows system DLLs are fine) ====="
+            objdump -p out/ZYNNM-XT-JUCE-J0.exe | grep "DLL Name" | tee out/dlls-needed.txt
+            copydeps out/ZYNNM-XT-JUCE-J0.exe out
+          else
+            echo "no exe was produced"
+          fi
+          cp -f engine-cmake.log engine-build.log juce-cmake.log juce-build.log out/ 2>/dev/null || true
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: zynnm-xt-ui-map-u0-ladder2
+          name: zynnm-xt-juce-j0
           path: out/

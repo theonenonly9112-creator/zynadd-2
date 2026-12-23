@@ -1,4 +1,4 @@
-name: ZYNNM XT UI Map U0 v2 (fixed exe selection) (Windows 32-bit)
+name: ZYNNM XT UI Map U0 DESIGNER U1 (Windows 32-bit)
 
 # U0 = the UI map.  A JUCE program that reads layout.json (made from the ZynAddSubFX .fl files),
 # draws every original window with its sections, and has an EDIT MODE to move/resize sections.
@@ -340,9 +340,10 @@ jobs:
           mkdir -p juce-u0
           cd juce-u0
           cat > Main.cpp <<'MAIN_EOF'
-          // ZYNNM XT UI MAP (U0)
-          // Reads layout.json (the map of every ZynAddSubFX window/section/control), draws it,
-          // and lets you move/resize sections in EDIT MODE, then save layout-edited.json.
+          // ZYNNM XT UI DESIGNER (U1)
+          // Reads layout.json (the map of every ZynAddSubFX window/section/control).
+          //  - Designer tab: build your own tabs and sub-tabs and place original sections on them (design.json).
+          //  - Original windows tab: view/edit the original windows (layout-edited.json).
           // No sound engine here yet. Later the engine is mapped onto this layout and editing gets locked.
           #include <JuceHeader.h>
           #include <csignal>
@@ -350,6 +351,9 @@ jobs:
           #include <cstdlib>
           #include <exception>
           #include <functional>
+          #include <map>
+          #include <vector>
+          #include <initializer_list>
 
           //==============================================================================
           // The engine is not mapped in U0. When it is (U1), set this to true: editing and saving get disabled.
@@ -777,10 +781,10 @@ jobs:
           };
 
           //==============================================================================
-          class MainComponent : public juce::Component
+          class SourceViewer : public juce::Component
           {
           public:
-              MainComponent()
+              SourceViewer()
               {
                   diary ("MainComponent: constructor start");
 
@@ -840,7 +844,7 @@ jobs:
                   diary ("MainComponent: constructor finished");
               }
 
-              ~MainComponent() override
+              ~SourceViewer() override
               {
                   diary ("MainComponent: destructor");
                   viewport.setViewedComponent (nullptr);
@@ -965,13 +969,987 @@ jobs:
           };
 
           //==============================================================================
+          //  DESIGNER (U1): build your own tabs and sub-tabs, and choose which original
+          //  sections each tab shows. Saved to design.json next to the exe.
+          //==============================================================================
+
+          // Always returns the list stored inside the object itself (never a copy), creating it if needed.
+          static juce::Array<juce::var>* arrayOfVar (const juce::var& owner, const char* name)
+          {
+              auto* o = owner.getDynamicObject();
+              if (o == nullptr) return nullptr;
+
+              const juce::Identifier id (name);
+              auto* v = o->getProperties().getVarPointer (id);
+
+              if (v == nullptr || ! v->isArray())
+              {
+                  o->setProperty (id, juce::Array<juce::var>());
+                  v = o->getProperties().getVarPointer (id);
+              }
+              return v != nullptr ? v->getArray() : nullptr;
+          }
+
+          static juce::var makeNode (const juce::String& name)
+          {
+              auto* o = new juce::DynamicObject();
+              o->setProperty ("name", name);
+              o->setProperty ("tabs", juce::Array<juce::var>());
+              o->setProperty ("items", juce::Array<juce::var>());
+              o->setProperty ("sel", 0);
+              return juce::var (o);
+          }
+
+          // A copy of one original section/control placed on a tab.
+          // Edit mode: drag to move, drag the yellow corner to scale it.
+          class SectionHost : public juce::Component
+          {
+          public:
+              SectionHost (const juce::var& item, const juce::var& sourceWidget, EditContext& c)
+                  : itemData (item), ctx (c)
+              {
+                  auto copy = sourceWidget.clone();
+                  if (auto* o = copy.getDynamicObject())
+                  {
+                      o->setProperty ("x", 0);
+                      o->setProperty ("y", 0);
+                  }
+
+                  innerCtx.zoom = 1.0f;
+                  inner.reset (new WidgetBox (copy, innerCtx));
+                  addAndMakeVisible (inner.get());
+                  setInterceptsMouseClicks (true, false);
+
+                  scale = (float) (double) itemData["scale"];
+                  if (scale < 0.2f) scale = 1.0f;
+                  applyBounds ((int) itemData["x"], (int) itemData["y"]);
+              }
+
+              const juce::var& getItemData() const { return itemData; }
+
+              juce::String describe() const
+              {
+                  return itemData["label"].toString() + "   x=" + juce::String (getX()) + " y=" + juce::String (getY())
+                         + " scale=" + juce::String (scale, 2);
+              }
+
+              void paintOverChildren (juce::Graphics& g) override
+              {
+                  if (! ctx.editMode) return;
+                  auto r = getLocalBounds().toFloat();
+                  g.setColour (Pal::green.withAlpha (0.35f));
+                  g.drawRect (r, 1.0f);
+
+                  if (ctx.selected == this)
+                  {
+                      g.setColour (juce::Colours::yellow);
+                      g.drawRect (r, 2.0f);
+                      g.fillRect (r.getRight() - 9.0f, r.getBottom() - 9.0f, 9.0f, 9.0f);
+                  }
+              }
+
+              void mouseDown (const juce::MouseEvent& e) override
+              {
+                  if (! ctx.editMode) return;
+                  ctx.onSelect (this);
+                  resizing    = (e.x > getWidth() - 12 && e.y > getHeight() - 12);
+                  startBounds = getBounds();
+                  startScale  = scale;
+                  if (auto* p = getParentComponent())
+                      grab = e.getEventRelativeTo (p).position;
+              }
+
+              void mouseDrag (const juce::MouseEvent& e) override
+              {
+                  if (! ctx.editMode) return;
+                  auto* p = getParentComponent();
+                  if (p == nullptr) return;
+
+                  const auto d = (e.getEventRelativeTo (p).position - grab).roundToInt();
+
+                  if (resizing)
+                  {
+                      const float newW = juce::jmax (8.0f, (float) startBounds.getWidth() + (float) d.x);
+                      scale = juce::jlimit (0.2f, 5.0f, startScale * newW / (float) juce::jmax (1, startBounds.getWidth()));
+                      applyBounds (getX(), getY());
+                  }
+                  else
+                  {
+                      setTopLeftPosition (startBounds.getX() + d.x, startBounds.getY() + d.y);
+                  }
+              }
+
+              void mouseUp (const juce::MouseEvent&) override
+              {
+                  if (ctx.editMode && (getBounds() != startBounds))
+                  {
+                      writeBack();
+                      ctx.onChanged();
+                  }
+              }
+
+          private:
+              juce::var                   itemData;
+              EditContext&                ctx;
+              EditContext                 innerCtx;
+              std::unique_ptr<WidgetBox>  inner;
+              float                       scale = 1.0f, startScale = 1.0f;
+              bool                        resizing = false;
+              juce::Rectangle<int>        startBounds;
+              juce::Point<float>          grab;
+
+              void applyBounds (int x, int y)
+              {
+                  inner->setTransform (juce::AffineTransform::scale (scale));
+                  setBounds (x, y,
+                             juce::jmax (4, juce::roundToInt ((float) inner->getWidth()  * scale)),
+                             juce::jmax (4, juce::roundToInt ((float) inner->getHeight() * scale)));
+              }
+
+              void writeBack()
+              {
+                  if (auto* o = itemData.getDynamicObject())
+                  {
+                      o->setProperty ("x", getX());
+                      o->setProperty ("y", getY());
+                      o->setProperty ("scale", (double) scale);
+                  }
+              }
+          };
+
+          // The free area of one leaf tab, holding the placed sections.
+          class CanvasPage : public juce::Component
+          {
+          public:
+              CanvasPage (const juce::var& node,
+                          const std::function<juce::var (const juce::var&)>& resolver,
+                          EditContext& c)
+              {
+                  if (auto* arr = node["items"].getArray())
+                      for (auto& it : *arr)
+                      {
+                          auto src = resolver (it);
+                          if (! src.isObject()) continue;
+
+                          auto* h = new SectionHost (it, src, c);
+                          hosts.add (h);
+                          addAndMakeVisible (h);
+                      }
+              }
+
+              void paint (juce::Graphics& g) override
+              {
+                  g.fillAll (Pal::bg);
+                  g.setColour (Pal::line.withAlpha (0.18f));
+                  for (int x = 0; x < getWidth(); x += 40)  g.drawVerticalLine (x, 0.0f, (float) getHeight());
+                  for (int y = 0; y < getHeight(); y += 40) g.drawHorizontalLine (y, 0.0f, (float) getWidth());
+              }
+
+          private:
+              juce::OwnedArray<SectionHost> hosts;
+          };
+
+          struct DesignerEnv
+          {
+              EditContext&                                 ctx;
+              std::function<juce::var (const juce::var&)>  resolve;
+              std::function<void()>                        onNavigate;
+          };
+
+          // Shows one node of the design: a row of tab buttons plus the selected child, or the canvas of a leaf.
+          class NodeView : public juce::Component
+          {
+          public:
+              NodeView (const juce::var& nodeVar, DesignerEnv& e) : node (nodeVar), env (e)
+              {
+                  auto* tabsArr = node["tabs"].getArray();
+
+                  if (tabsArr != nullptr && tabsArr->size() > 0)
+                  {
+                      const int sel = juce::jlimit (0, tabsArr->size() - 1, (int) node["sel"]);
+
+                      for (int i = 0; i < tabsArr->size(); ++i)
+                      {
+                          auto* b = new juce::TextButton ((*tabsArr)[i]["name"].toString());
+                          b->setClickingTogglesState (false);
+                          b->setColour (juce::TextButton::buttonColourId,   Pal::panel2);
+                          b->setColour (juce::TextButton::buttonOnColourId, Pal::green.darker (0.35f));
+                          b->setColour (juce::TextButton::textColourOffId,  Pal::text);
+                          b->setColour (juce::TextButton::textColourOnId,   juce::Colours::white);
+                          b->setToggleState (i == sel, juce::dontSendNotification);
+                          b->onClick = [this, i]
+                          {
+                              if (auto* o = node.getDynamicObject()) o->setProperty ("sel", i);
+                              env.onNavigate();
+                          };
+                          buttons.add (b);
+                          addAndMakeVisible (b);
+                      }
+
+                      child.reset (new NodeView ((*tabsArr)[sel], env));
+                      addAndMakeVisible (child.get());
+                  }
+                  else
+                  {
+                      canvas.reset (new CanvasPage (node, env.resolve, env.ctx));
+                      addAndMakeVisible (canvas.get());
+                  }
+              }
+
+              void resized() override
+              {
+                  auto r = getLocalBounds();
+
+                  if (! buttons.isEmpty())
+                  {
+                      auto bar = r.removeFromTop (32).reduced (2, 3);
+                      juce::Font f (14.0f);
+                      for (auto* b : buttons)
+                      {
+                          const int w = f.getStringWidth (b->getButtonText()) + 30;
+                          b->setBounds (bar.removeFromLeft (w).reduced (1, 0));
+                      }
+                  }
+
+                  if (child  != nullptr) child->setBounds (r);
+                  if (canvas != nullptr) canvas->setBounds (r);
+              }
+
+          private:
+              juce::var                       node;
+              DesignerEnv&                    env;
+              juce::OwnedArray<juce::TextButton> buttons;
+              std::unique_ptr<NodeView>       child;
+              std::unique_ptr<CanvasPage>     canvas;
+          };
+
+          // Small helper so two lists can share the same boilerplate.
+          class RowsModel : public juce::ListBoxModel
+          {
+          public:
+              std::function<int()>                                         numRows;
+              std::function<void (int, juce::Graphics&, int, int, bool)>   paintRow;
+              std::function<void (int)>                                    onSelect;
+
+              int getNumRows() override { return numRows ? numRows() : 0; }
+
+              void paintListBoxItem (int row, juce::Graphics& g, int w, int h, bool selected) override
+              {
+                  if (paintRow) paintRow (row, g, w, h, selected);
+              }
+
+              void selectedRowsChanged (int lastRowSelected) override
+              {
+                  if (onSelect && lastRowSelected >= 0) onSelect (lastRowSelected);
+              }
+          };
+
+          struct StructRow { std::vector<int> path; int depth; juce::String name; };
+          struct SrcRow    { int id; int depth; juce::String text; };
+
+          class DesignerComponent : public juce::Component
+          {
+          public:
+              DesignerComponent()
+                  : env { ctx, [this] (const juce::var& item) { return resolveItem (item); }, [this] { navigateSoon(); } }
+              {
+                  diary ("Designer: constructor start");
+                  ctx.editMode = true;
+
+                  for (auto* c : std::initializer_list<juce::Component*> {
+                           &tabsLabel, &nameBox, &addTabBtn, &addSubBtn, &renameBtn, &deleteBtn, &upBtn, &downBtn,
+                           &structList, &srcLabel, &srcPageBox, &onlySectionsToggle, &srcList,
+                           &addItemBtn, &removeItemBtn, &saveBtn, &reloadBtn, &editToggle, &status })
+                      addAndMakeVisible (c);
+
+                  tabsLabel.setText ("TABS AND SUB-TABS", juce::dontSendNotification);
+                  srcLabel.setText  ("PLACE ORIGINAL SECTIONS", juce::dontSendNotification);
+                  for (auto* l : { &tabsLabel, &srcLabel })
+                  {
+                      l->setColour (juce::Label::textColourId, Pal::green);
+                      l->setFont (juce::Font (13.0f, juce::Font::bold));
+                  }
+
+                  nameBox.setTextToShowWhenEmpty ("type a tab name here", Pal::dim);
+                  addTabBtn.setButtonText    ("Add tab");
+                  addSubBtn.setButtonText    ("Add sub-tab");
+                  renameBtn.setButtonText    ("Rename");
+                  deleteBtn.setButtonText    ("Delete");
+                  upBtn.setButtonText        ("Move up");
+                  downBtn.setButtonText      ("Move down");
+                  addItemBtn.setButtonText   ("Add to current tab");
+                  removeItemBtn.setButtonText ("Remove selected");
+                  saveBtn.setButtonText      ("Save design");
+                  reloadBtn.setButtonText    ("Reload");
+                  editToggle.setButtonText   ("Edit mode");
+                  editToggle.setToggleState  (true, juce::dontSendNotification);
+                  onlySectionsToggle.setButtonText ("sections only");
+                  onlySectionsToggle.setToggleState (true, juce::dontSendNotification);
+                  status.setColour (juce::Label::textColourId, Pal::green);
+                  status.setFont (juce::Font (13.0f));
+
+                  if (engineMapped)
+                  {
+                      editToggle.setEnabled (false);
+                      saveBtn.setEnabled (false);
+                  }
+
+                  structModel.numRows  = [this] { return (int) structRows.size(); };
+                  structModel.paintRow = [this] (int row, juce::Graphics& g, int w, int h, bool selected)
+                  {
+                      if (row < 0 || row >= (int) structRows.size()) return;
+                      const auto& r = structRows[(size_t) row];
+                      g.fillAll (selected ? Pal::green.darker (0.55f) : Pal::dark);
+                      g.setColour (Pal::text);
+                      g.setFont (13.0f);
+                      g.drawText (r.name, 8 + r.depth * 16, 0, w - 10, h, juce::Justification::centredLeft, true);
+                  };
+                  structModel.onSelect = [this] (int row) { onStructRow (row); };
+                  structList.setModel (&structModel);
+                  structList.setRowHeight (22);
+
+                  srcModel.numRows  = [this] { return (int) srcRows.size(); };
+                  srcModel.paintRow = [this] (int row, juce::Graphics& g, int w, int h, bool selected)
+                  {
+                      if (row < 0 || row >= (int) srcRows.size()) return;
+                      const auto& r = srcRows[(size_t) row];
+                      g.fillAll (selected ? Pal::green.darker (0.55f) : Pal::dark);
+                      g.setColour (Pal::text);
+                      g.setFont (12.0f);
+                      g.drawText (r.text, 6 + r.depth * 12, 0, w - 8, h, juce::Justification::centredLeft, true);
+                  };
+                  srcList.setModel (&srcModel);
+                  srcList.setRowHeight (20);
+
+                  srcPageBox.onChange           = [this] { rebuildSourceRows(); };
+                  onlySectionsToggle.onClick    = [this] { rebuildSourceRows(); };
+                  addTabBtn.onClick             = [this] { addTab(); };
+                  addSubBtn.onClick             = [this] { addSubTab(); };
+                  renameBtn.onClick             = [this] { renameTab(); };
+                  deleteBtn.onClick             = [this] { deleteTab(); };
+                  upBtn.onClick                 = [this] { moveTab (-1); };
+                  downBtn.onClick               = [this] { moveTab (+1); };
+                  addItemBtn.onClick            = [this] { addToTab(); };
+                  removeItemBtn.onClick         = [this] { removeSelectedItem(); };
+                  saveBtn.onClick               = [this] { saveDesign(); };
+                  reloadBtn.onClick             = [this] { loadDesign(); rebuildAll(); };
+                  editToggle.onClick            = [this]
+                  {
+                      ctx.editMode = editToggle.getToggleState();
+                      if (view) view->repaint();
+                      updateStatus();
+                  };
+
+                  ctx.onSelect = [this] (juce::Component* c)
+                  {
+                      if (ctx.selected != nullptr) ctx.selected->repaint();
+                      ctx.selected = c;
+                      if (c != nullptr) c->repaint();
+                      updateStatus();
+                  };
+                  ctx.onChanged = [this] { dirty = true; updateStatus(); };
+
+                  loadSource();
+                  loadDesign();
+                  rebuildSourceRows();
+                  rebuildAll();
+                  diary ("Designer: constructor finished");
+              }
+
+              ~DesignerComponent() override { diary ("Designer: destructor"); }
+
+              void paint (juce::Graphics& g) override { g.fillAll (Pal::bg); }
+
+              void resized() override
+              {
+                  auto r    = getLocalBounds();
+                  auto left = r.removeFromLeft (320).reduced (6);
+
+                  tabsLabel.setBounds (left.removeFromTop (20));
+                  nameBox.setBounds   (left.removeFromTop (26));
+                  left.removeFromTop (4);
+                  {
+                      auto row = left.removeFromTop (26);
+                      addTabBtn.setBounds (row.removeFromLeft (row.getWidth() / 2).reduced (1));
+                      addSubBtn.setBounds (row.reduced (1));
+                  }
+                  {
+                      auto row = left.removeFromTop (26);
+                      const int w = row.getWidth() / 4;
+                      renameBtn.setBounds (row.removeFromLeft (w).reduced (1));
+                      deleteBtn.setBounds (row.removeFromLeft (w).reduced (1));
+                      upBtn.setBounds     (row.removeFromLeft (w).reduced (1));
+                      downBtn.setBounds   (row.reduced (1));
+                  }
+                  left.removeFromTop (4);
+                  structList.setBounds (left.removeFromTop (190));
+                  left.removeFromTop (8);
+
+                  srcLabel.setBounds (left.removeFromTop (20));
+                  srcPageBox.setBounds (left.removeFromTop (26));
+                  onlySectionsToggle.setBounds (left.removeFromTop (22));
+
+                  auto bottom = left.removeFromBottom (92);
+                  srcList.setBounds (left);
+
+                  {
+                      auto row = bottom.removeFromTop (28);
+                      addItemBtn.setBounds    (row.removeFromLeft (row.getWidth() / 2 + 20).reduced (1));
+                      removeItemBtn.setBounds (row.reduced (1));
+                  }
+                  {
+                      auto row = bottom.removeFromTop (28);
+                      saveBtn.setBounds   (row.removeFromLeft (row.getWidth() / 2).reduced (1));
+                      reloadBtn.setBounds (row.reduced (1));
+                  }
+                  editToggle.setBounds (bottom.removeFromTop (26));
+
+                  status.setBounds (r.removeFromBottom (26));
+                  if (view != nullptr) view->setBounds (r);
+              }
+
+          private:
+              EditContext   ctx;
+              DesignerEnv   env;
+
+              juce::var     source, design;
+              std::map<int, juce::var>           srcById;
+              std::map<juce::String, juce::var>  pageById;
+              std::vector<StructRow>             structRows;
+              std::vector<SrcRow>                srcRows;
+              std::vector<int>                   structSel;
+              bool                               dirty = false, updatingList = false;
+              juce::String                       message;
+
+              juce::Label          tabsLabel, srcLabel, status;
+              juce::TextEditor     nameBox;
+              juce::TextButton     addTabBtn, addSubBtn, renameBtn, deleteBtn, upBtn, downBtn,
+                                   addItemBtn, removeItemBtn, saveBtn, reloadBtn;
+              juce::ComboBox       srcPageBox;
+              juce::ToggleButton   onlySectionsToggle, editToggle;
+              RowsModel            structModel, srcModel;
+              juce::ListBox        structList, srcList;
+              std::unique_ptr<NodeView> view;
+
+              static juce::File exeDir()
+              {
+                  return juce::File::getSpecialLocation (juce::File::currentExecutableFile).getParentDirectory();
+              }
+
+              // ---------- loading ----------
+              void collectIds (const juce::var& widgets)
+              {
+                  if (auto* arr = widgets.getArray())
+                      for (auto& w : *arr)
+                      {
+                          srcById[(int) w["id"]] = w;
+                          collectIds (w["children"]);
+                      }
+              }
+
+              void loadSource()
+              {
+                  srcById.clear();
+                  pageById.clear();
+                  source = juce::JSON::parse (exeDir().getChildFile ("layout.json"));
+                  srcPageBox.clear (juce::dontSendNotification);
+
+                  if (auto* pages = source["pages"].getArray())
+                  {
+                      int id = 1;
+                      for (auto& p : *pages)
+                      {
+                          pageById[p["id"].toString()] = p;
+                          collectIds (p["widgets"]);
+                          srcPageBox.addItem (p["class"].toString() + " / " + p["title"].toString(), id++);
+                      }
+                      srcPageBox.setSelectedId (1, juce::dontSendNotification);
+                  }
+                  else
+                      message = "layout.json was not found next to the exe - the section list will be empty.";
+              }
+
+              juce::var makeDefaultDesign()
+              {
+                  auto engines = makeNode ("ENGINES");
+                  if (auto* arr = arrayOfVar (engines, "tabs"))
+                  {
+                      arr->add (makeNode ("ADD SYNTH"));
+                      arr->add (makeNode ("SUB SYNTH"));
+                      arr->add (makeNode ("PAD SYNTH"));
+                  }
+
+                  juce::Array<juce::var> tabs;
+                  tabs.add (engines);
+                  for (auto* n : { "FX", "MATRIX", "GLOBAL", "PANEL", "SEQUENCE" })
+                      tabs.add (makeNode (n));
+
+                  auto* root = new juce::DynamicObject();
+                  root->setProperty ("version", 2);
+                  root->setProperty ("sel", 0);
+                  root->setProperty ("tabs", tabs);
+                  return juce::var (root);
+              }
+
+              void loadDesign()
+              {
+                  auto f = exeDir().getChildFile ("design.json");
+                  juce::var parsed = f.existsAsFile() ? juce::JSON::parse (f) : juce::var();
+
+                  if (parsed.isObject() && parsed["tabs"].getArray() != nullptr)
+                  {
+                      design  = parsed;
+                      message = "Loaded design.json";
+                  }
+                  else
+                  {
+                      design  = makeDefaultDesign();
+                      message = "Started a new design (no design.json yet).";
+                  }
+
+                  structSel.clear();
+                  dirty = false;
+              }
+
+              void saveDesign()
+              {
+                  auto f = exeDir().getChildFile ("design.json");
+                  if (f.replaceWithText (juce::JSON::toString (design)))
+                  {
+                      dirty   = false;
+                      message = "Saved " + f.getFullPathName();
+                  }
+                  else
+                      message = "Could not save " + f.getFullPathName();
+                  updateStatus();
+              }
+
+              // ---------- finding things in the design ----------
+              juce::var getNode (const std::vector<int>& path)
+              {
+                  juce::var cur = design;
+                  for (int idx : path)
+                  {
+                      auto* arr = cur["tabs"].getArray();
+                      if (arr == nullptr || idx < 0 || idx >= arr->size()) return juce::var();
+                      cur = (*arr)[idx];
+                  }
+                  return cur;
+              }
+
+              juce::Array<juce::var>* parentArray (const std::vector<int>& path)
+              {
+                  if (path.empty()) return nullptr;
+                  std::vector<int> parent (path.begin(), path.end() - 1);
+                  auto node = getNode (parent);
+                  return arrayOfVar (node, "tabs");
+              }
+
+              std::vector<int> leafPath()
+              {
+                  std::vector<int> p;
+                  juce::var cur = design;
+                  for (;;)
+                  {
+                      auto* arr = cur["tabs"].getArray();
+                      if (arr == nullptr || arr->size() == 0) break;
+                      const int idx = juce::jlimit (0, arr->size() - 1, (int) cur["sel"]);
+                      p.push_back (idx);
+                      cur = (*arr)[idx];
+                  }
+                  return p;
+              }
+
+              void setSelAlong (const std::vector<int>& path)
+              {
+                  juce::var cur = design;
+                  for (int idx : path)
+                  {
+                      if (auto* o = cur.getDynamicObject()) o->setProperty ("sel", idx);
+                      auto* arr = cur["tabs"].getArray();
+                      if (arr == nullptr || idx < 0 || idx >= arr->size()) return;
+                      cur = (*arr)[idx];
+                  }
+              }
+
+              // ---------- source sections ----------
+              juce::var resolveItem (const juce::var& item)
+              {
+                  const int wid = (int) item["src"];
+                  if (wid > 0)
+                  {
+                      auto it = srcById.find (wid);
+                      return it != srcById.end() ? it->second : juce::var();
+                  }
+
+                  auto pit = pageById.find (item["page"].toString());
+                  if (pit == pageById.end()) return juce::var();
+
+                  const auto& page = pit->second;
+                  auto* o = new juce::DynamicObject();
+                  o->setProperty ("kind", "group");
+                  o->setProperty ("fltk", "Fl_Window");
+                  o->setProperty ("cls", "");
+                  o->setProperty ("osc", "");
+                  o->setProperty ("label", page["title"]);
+                  o->setProperty ("x", 0);
+                  o->setProperty ("y", 0);
+                  o->setProperty ("w", page["w"]);
+                  o->setProperty ("h", page["h"]);
+                  o->setProperty ("children", page["widgets"]);
+                  return juce::var (o);
+              }
+
+              juce::String currentPageId()
+              {
+                  if (auto* pages = source["pages"].getArray())
+                  {
+                      const int idx = srcPageBox.getSelectedId() - 1;
+                      if (idx >= 0 && idx < pages->size()) return (*pages)[idx]["id"].toString();
+                  }
+                  return {};
+              }
+
+              void addSrcRows (const juce::var& widgets, int depth)
+              {
+                  if (auto* arr = widgets.getArray())
+                      for (auto& w : *arr)
+                      {
+                          const juce::String kind = w["kind"].toString();
+                          const bool isSection = (kind == "group" || kind == "subpanel");
+
+                          if (isSection || ! onlySectionsToggle.getToggleState())
+                          {
+                              juce::String name = w["label"].toString();
+                              if (name.isEmpty()) name = w["cls"].toString();
+                              if (name.isEmpty()) name = w["osc"].toString();
+                              srcRows.push_back ({ (int) w["id"], depth, kind + ":  " + name + "    #" + juce::String ((int) w["id"]) });
+                          }
+
+                          addSrcRows (w["children"], isSection ? depth + 1 : depth);
+                      }
+              }
+
+              void rebuildSourceRows()
+              {
+                  srcRows.clear();
+
+                  if (auto* pages = source["pages"].getArray())
+                  {
+                      const int idx = srcPageBox.getSelectedId() - 1;
+                      if (idx >= 0 && idx < pages->size())
+                      {
+                          auto page = (*pages)[idx];
+                          srcRows.push_back ({ 0, 0, "[ WHOLE WINDOW ]  " + page["title"].toString() });
+                          addSrcRows (page["widgets"], 0);
+                      }
+                  }
+                  srcList.updateContent();
+                  srcList.deselectAllRows();
+              }
+
+              // ---------- structure list ----------
+              void collectRows (const juce::var& parentNode, std::vector<int> path, int depth)
+              {
+                  if (auto* arr = parentNode["tabs"].getArray())
+                      for (int i = 0; i < arr->size(); ++i)
+                      {
+                          auto p = path;
+                          p.push_back (i);
+                          structRows.push_back ({ p, depth, (*arr)[i]["name"].toString() });
+                          collectRows ((*arr)[i], p, depth + 1);
+                      }
+              }
+
+              void refreshStruct()
+              {
+                  structRows.clear();
+                  collectRows (design, {}, 0);
+
+                  updatingList = true;
+                  structList.updateContent();
+                  structList.deselectAllRows();
+                  for (size_t i = 0; i < structRows.size(); ++i)
+                      if (structRows[i].path == structSel)
+                      {
+                          structList.selectRow ((int) i);
+                          break;
+                      }
+                  updatingList = false;
+              }
+
+              void onStructRow (int row)
+              {
+                  if (updatingList || row < 0 || row >= (int) structRows.size()) return;
+                  structSel = structRows[(size_t) row].path;
+                  setSelAlong (structSel);
+                  nameBox.setText (structRows[(size_t) row].name, juce::dontSendNotification);
+                  rebuildView();
+              }
+
+              // ---------- tab actions ----------
+              juce::String typedName (const juce::String& fallback)
+              {
+                  auto t = nameBox.getText().trim();
+                  return t.isEmpty() ? fallback : t;
+              }
+
+              void addTab()
+              {
+                  auto n = makeNode (typedName ("New tab"));
+
+                  if (structSel.empty())
+                  {
+                      if (auto* arr = arrayOfVar (design, "tabs"))
+                      {
+                          arr->add (n);
+                          structSel = { arr->size() - 1 };
+                      }
+                  }
+                  else if (auto* arr = parentArray (structSel))
+                  {
+                      const int at = structSel.back() + 1;
+                      arr->insert (at, n);
+                      structSel.back() = at;
+                  }
+
+                  setSelAlong (structSel);
+                  finishStructChange();
+              }
+
+              void addSubTab()
+              {
+                  if (structSel.empty()) { message = "Click a tab in the list first, then press Add sub-tab."; updateStatus(); return; }
+
+                  auto node = getNode (structSel);
+                  auto* arr = arrayOfVar (node, "tabs");
+                  auto* its = arrayOfVar (node, "items");
+                  if (arr == nullptr || its == nullptr) return;
+
+                  const bool moveItems = arr->isEmpty() && its->size() > 0;
+                  auto child = makeNode (typedName (moveItems ? "Main" : "New sub-tab"));
+
+                  if (moveItems)
+                  {
+                      if (auto* childItems = arrayOfVar (child, "items")) childItems->addArray (*its);
+                      its->clear();
+                  }
+
+                  arr->add (child);
+                  if (auto* o = node.getDynamicObject()) o->setProperty ("sel", arr->size() - 1);
+                  structSel.push_back (arr->size() - 1);
+                  setSelAlong (structSel);
+                  finishStructChange();
+              }
+
+              void renameTab()
+              {
+                  if (structSel.empty()) { message = "Click a tab in the list first."; updateStatus(); return; }
+                  auto node = getNode (structSel);
+                  if (auto* o = node.getDynamicObject()) o->setProperty ("name", typedName (node["name"].toString()));
+                  finishStructChange();
+              }
+
+              void deleteTab()
+              {
+                  if (structSel.empty()) { message = "Click a tab in the list first."; updateStatus(); return; }
+
+                  if (auto* arr = parentArray (structSel))
+                  {
+                      const int at = structSel.back();
+                      if (at >= 0 && at < arr->size()) arr->remove (at);
+                  }
+                  structSel.pop_back();
+                  finishStructChange();
+              }
+
+              void moveTab (int dir)
+              {
+                  if (structSel.empty()) { message = "Click a tab in the list first."; updateStatus(); return; }
+
+                  if (auto* arr = parentArray (structSel))
+                  {
+                      const int at = structSel.back(), to = at + dir;
+                      if (at >= 0 && to >= 0 && to < arr->size())
+                      {
+                          arr->swap (at, to);
+                          structSel.back() = to;
+                          setSelAlong (structSel);
+                      }
+                  }
+                  finishStructChange();
+              }
+
+              void finishStructChange()
+              {
+                  dirty = true;
+                  rebuildAll();
+              }
+
+              // ---------- placing sections ----------
+              void addToTab()
+              {
+                  const int row = srcList.getSelectedRow();
+                  if (row < 0 || row >= (int) srcRows.size())
+                  {
+                      message = "Pick a section in the list first.";
+                      updateStatus();
+                      return;
+                  }
+
+                  auto leaf = leafPath();
+                  if (leaf.empty())
+                  {
+                      message = "There is no tab yet - press Add tab first.";
+                      updateStatus();
+                      return;
+                  }
+
+                  auto node = getNode (leaf);
+                  auto* items = arrayOfVar (node, "items");
+                  if (items == nullptr) return;
+
+                  const int n = items->size();
+                  auto* o = new juce::DynamicObject();
+                  o->setProperty ("src", srcRows[(size_t) row].id);
+                  o->setProperty ("page", currentPageId());
+                  o->setProperty ("label", srcRows[(size_t) row].text);
+                  o->setProperty ("x", 10 + 16 * (n % 12));
+                  o->setProperty ("y", 10 + 16 * (n % 12));
+                  o->setProperty ("scale", 1.0);
+                  items->add (juce::var (o));
+
+                  dirty = true;
+                  rebuildView();
+              }
+
+              void removeSelectedItem()
+              {
+                  auto* host = dynamic_cast<SectionHost*> (ctx.selected);
+                  if (host == nullptr) { message = "Click a placed section on the canvas first (Edit mode must be on)."; updateStatus(); return; }
+
+                  auto leaf = leafPath();
+                  auto node = getNode (leaf);
+                  if (auto* items = arrayOfVar (node, "items")) items->removeFirstMatchingValue (host->getItemData());
+
+                  ctx.selected = nullptr;
+                  dirty = true;
+                  rebuildView();
+              }
+
+              // ---------- view ----------
+              void rebuildAll()
+              {
+                  refreshStruct();
+                  rebuildView();
+              }
+
+              void rebuildView()
+              {
+                  ctx.selected = nullptr;
+                  view.reset();
+                  view.reset (new NodeView (design, env));
+                  addAndMakeVisible (view.get());
+                  resized();
+                  updateStatus();
+              }
+
+              void navigateSoon()
+              {
+                  juce::MessageManager::callAsync ([safe = juce::Component::SafePointer<DesignerComponent> (this)]
+                  {
+                      if (auto* d = safe.getComponent())
+                      {
+                          d->structSel = d->leafPath();
+                          d->refreshStruct();
+                          d->rebuildView();
+                      }
+                  });
+              }
+
+              void updateStatus()
+              {
+                  juce::String path;
+                  juce::var cur = design;
+                  for (int idx : leafPath())
+                  {
+                      auto* arr = cur["tabs"].getArray();
+                      if (arr == nullptr) break;
+                      cur = (*arr)[idx];
+                      path += (path.isEmpty() ? "" : "  >  ") + cur["name"].toString();
+                  }
+
+                  juce::String s = "Current tab: " + (path.isEmpty() ? juce::String ("(none)") : path) + "    ";
+                  s += ctx.editMode ? "EDIT: drag a section to move it, drag its yellow corner to scale it.    "
+                                    : "View mode.    ";
+                  if (auto* host = dynamic_cast<SectionHost*> (ctx.selected)) s += "Selected: " + host->describe() + "    ";
+                  if (message.isNotEmpty()) s += "[" + message + "]  ";
+                  if (dirty) s += "UNSAVED CHANGES";
+                  status.setText (s, juce::dontSendNotification);
+              }
+          };
+
+          // Top level: switch between the Designer and the plain viewer of the original windows.
+          class RootComponent : public juce::Component
+          {
+          public:
+              RootComponent()
+              {
+                  addAndMakeVisible (designBtn);
+                  addAndMakeVisible (sourceBtn);
+                  designBtn.setButtonText ("Designer  (build your own tabs)");
+                  sourceBtn.setButtonText ("Original windows  (view only)");
+                  for (auto* b : { &designBtn, &sourceBtn })
+                  {
+                      b->setClickingTogglesState (false);
+                      b->setColour (juce::TextButton::buttonColourId,   Pal::panel2);
+                      b->setColour (juce::TextButton::buttonOnColourId, Pal::green.darker (0.35f));
+                  }
+                  designBtn.onClick = [this] { show (0); };
+                  sourceBtn.onClick = [this] { show (1); };
+
+                  show (0);
+                  setSize (1280, 800);
+              }
+
+              void show (int which)
+              {
+                  content.reset();
+                  if (which == 0) content.reset (new DesignerComponent());
+                  else            content.reset (new SourceViewer());
+                  addAndMakeVisible (content.get());
+
+                  designBtn.setToggleState (which == 0, juce::dontSendNotification);
+                  sourceBtn.setToggleState (which == 1, juce::dontSendNotification);
+                  resized();
+              }
+
+              void paint (juce::Graphics& g) override { g.fillAll (Pal::bg); }
+
+              void resized() override
+              {
+                  auto r   = getLocalBounds();
+                  auto bar = r.removeFromTop (34).reduced (4);
+                  designBtn.setBounds (bar.removeFromLeft (230));
+                  bar.removeFromLeft (6);
+                  sourceBtn.setBounds (bar.removeFromLeft (230));
+                  if (content != nullptr) content->setBounds (r);
+              }
+
+          private:
+              juce::TextButton designBtn, sourceBtn;
+              std::unique_ptr<juce::Component> content;
+          };
+
+
+          //==============================================================================
           class MapApp : public juce::JUCEApplication
           {
           public:
               MapApp()            { diary ("MapApp: constructed (JUCE created the application)"); }
               ~MapApp() override  { diary ("MapApp: destroyed"); }
 
-              const juce::String getApplicationName() override    { return "ZYNNM XT UI Map"; }
+              const juce::String getApplicationName() override    { return "ZYNNM XT UI Designer"; }
               const juce::String getApplicationVersion() override { return "0.0.1"; }
 
               void initialise (const juce::String& commandLine) override
@@ -1026,7 +2004,7 @@ jobs:
                       diary ("MainWindow: native title bar set");
                       setResizable (true, false);
                       diary ("MainWindow: creating content");
-                      setContentOwned (new MainComponent(), true);
+                      setContentOwned (new RootComponent(), true);
                       diary ("MainWindow: content created");
                       centreWithSize (getWidth(), getHeight());
                       diary ("MainWindow: centred, about to show");
@@ -1160,7 +2138,7 @@ jobs:
           add_subdirectory("${JUCE_DIR}" juce)
 
           juce_add_gui_app(ZynnmUiMap
-              PRODUCT_NAME "ZYNNM XT UI Map"
+              PRODUCT_NAME "ZYNNM XT UI Designer"
               COMPANY_NAME "ZYNNM")
 
           juce_generate_juce_header(ZynnmUiMap)
@@ -1218,7 +2196,7 @@ jobs:
           echo "all exe files found:"; find build-juce -name '*.exe' -exec ls -la {} \;
           EXE=$(find build-juce -path '*ZynnmUiMap_artefacts*' -name '*.exe' | head -n 1)
           echo "chosen program: $EXE"
-          if [ -n "$EXE" ]; then cp "$EXE" out/ZYNNM-XT-UI-Map-U0.exe; else echo "no JUCE exe was produced"; fi
+          if [ -n "$EXE" ]; then cp "$EXE" out/ZYNNM-XT-UI-Designer.exe; else echo "no JUCE exe was produced"; fi
           for f in out/*.exe; do
             echo "===== $f ====="; ls -la "$f"
             objdump -p "$f" | grep "DLL Name" | tee "out/dlls-$(basename "$f" .exe).txt"
@@ -1242,14 +2220,14 @@ jobs:
             } > "out/$name"
             sed -i 's/$/\r/' "out/$name"
           }
-          mkbat "run-1-map-quitnow.bat"     ZYNNM-XT-UI-Map-U0.exe  "quitnow"     "ZYNNM-XT-UI-Map-U0-early-log.txt" "Test 1: the JUCE program starts and quits at once, no window."
-          mkbat "run-2-map-emptywindow.bat" ZYNNM-XT-UI-Map-U0.exe  "emptywindow" "ZYNNM-XT-UI-Map-U0-early-log.txt" "Test 2: the JUCE program shows an empty window. Close the window to continue."
-          mkbat "run-3-map-full.bat"        ZYNNM-XT-UI-Map-U0.exe  ""            "ZYNNM-XT-UI-Map-U0-early-log.txt" "Test 3: the full map program. Close its window to continue."
+          mkbat "run-1-map-quitnow.bat"     ZYNNM-XT-UI-Designer.exe  "quitnow"     "ZYNNM-XT-UI-Designer-early-log.txt" "Test 1: the JUCE program starts and quits at once, no window."
+          mkbat "run-2-map-emptywindow.bat" ZYNNM-XT-UI-Designer.exe  "emptywindow" "ZYNNM-XT-UI-Designer-early-log.txt" "Test 2: the JUCE program shows an empty window. Close the window to continue."
+          mkbat "run-3-map-full.bat"        ZYNNM-XT-UI-Designer.exe  ""            "ZYNNM-XT-UI-Designer-early-log.txt" "Test 3: the full map program. Close its window to continue."
           cp -f layout.json out/ 2>/dev/null || true
           cp -f juce-cmake.log juce-build.log out/ 2>/dev/null || true
           ls -la out
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: zynnm-xt-ui-map-u0-v2
+          name: zynnm-xt-ui-designer-u1
           path: out/

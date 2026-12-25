@@ -1,6 +1,6 @@
-name: ZYNNM XT JUCE J3 (Windows 32-bit)
+name: ZYNNM XT JUCE J4 (Windows 32-bit)
 
-# J3 = J2 plus switches, menus, coarse detune and an amplitude envelope sketch.
+# J4 = ADSynth Global window plus a Voices tab.
 # Opens a JUCE window that plays the ZynAddSubFX sound engine.
 # Needs zynaddsubfx-3.0.3-bluegreen-theme.tar.bz2 in the repository root (same file as stage 23).
 
@@ -116,10 +116,10 @@ jobs:
           tail -n 15 ../../engine-build.log
           echo "ninja exit code: $STATUS"
           exit $STATUS
-      - name: Write the J3 program
+      - name: Write the J4 program
         run: |
-          mkdir -p juce-j3
-          cd juce-j3
+          mkdir -p juce-j4
+          cd juce-j4
           cat > ZynEngine.h <<'ZYNH_EOF'
           // ZynEngine.h - a tiny wrapper around the ZynAddSubFX sound engine.
           // It includes NO engine headers, so JUCE code can use it without name clashes.
@@ -175,7 +175,7 @@ jobs:
           #include <utility>
 
           // ---- diary file ----
-          static char g_logPath[1024] = "zynnm-j3-log.txt";
+          static char g_logPath[1024] = "zynnm-j4-log.txt";
 
           void zynLogInit (const char* path)
           {
@@ -248,7 +248,8 @@ jobs:
                           changes.swap (impl->queue);
                       }
                       for (const auto& c : changes)
-                          if (c.first.find ("PStereo") != std::string::npos || c.first.find ("Hrandgrouping") != std::string::npos)
+                          if (c.first.find ("PStereo") != std::string::npos || c.first.find ("Hrandgrouping") != std::string::npos
+                || c.first.find ("Enabled") != std::string::npos || c.first.find ("Presonance") != std::string::npos)
                               impl->middleware->transmitMsg (c.first.c_str(), c.second ? "T" : "F");   // on/off switch
                           else if (c.first.find ("Lfo/Pfreq") != std::string::npos)   // LFO speed is a decimal, 0 to 1
                 impl->middleware->transmitMsg (c.first.c_str(), "f", c.second / 127.0f);
@@ -322,8 +323,8 @@ jobs:
           }
           ZYNCPP_EOF
           cat > Main.cpp <<'MAIN_EOF'
-          // Main.cpp - ZYNNM XT JUCE J3: an empty JUCE window that runs the ZynAddSubFX engine.
-          // Goal of J3: check that two real knobs change the engine sound.
+          // Main.cpp - ZYNNM XT JUCE J4: an empty JUCE window that runs the ZynAddSubFX engine.
+          // Goal of J4: check that two real knobs change the engine sound.
           #include <JuceHeader.h>
           #include <vector>
           #include "ZynEngine.h"
@@ -574,6 +575,119 @@ jobs:
           };
 
           //==============================================================================
+          // The eight ADSynth voices. The screen remembers each voice's values.
+          class VoicePage : public juce::Component
+          {
+              struct V { const char* name; const char* path; int def, min, max; };
+              static constexpr int numKnobs = 14, numSwitches = 3;
+
+          public:
+              VoicePage (std::unique_ptr<ZynEngine>& e) : engine (e)
+              {
+                  setOpaque (true);
+                  static const V k[numKnobs] = {
+                      {"Volume","PVolume",100,0,127}, {"Pan","PPanning",64,0,127}, {"Vel.Sns","PAmpVelocityScaleFunction",127,0,127},
+                      {"Delay","PDelay",0,0,127}, {"Phase","Poscilphase",64,0,127},
+                      {"Octave","octave",0,-8,7}, {"Coarse","coarsedetune",0,-64,63}, {"Detune","PDetune",8192,0,16383},
+                      {"Unison","Unison_size",1,1,50}, {"Spread","Unison_frequency_spread",60,0,127},
+                      {"Attack","AmpEnvelope/PA_dt",0,0,127}, {"Decay","AmpEnvelope/PD_dt",100,0,127},
+                      {"Sustain","AmpEnvelope/PS_val",127,0,127}, {"Release","AmpEnvelope/PR_dt",100,0,127} };
+                  static const char* swName[numSwitches] = { "Voice on", "Own amp envelope", "Resonance" };
+                  static const char* swPath[numSwitches] = { "Enabled", "PAmpEnvelopeEnabled", "Presonance" };
+
+                  for (int v = 0; v < 8; ++v)
+                  {
+                      for (int i = 0; i < numKnobs; ++i) val[v][i] = k[i].def;
+                      on[v][0] = (v == 0);  on[v][1] = false;  on[v][2] = true;
+                      type[v] = 0;
+                      voice.addItem ("Voice " + juce::String (v + 1), v + 1);
+                  }
+                  for (int i = 0; i < numKnobs; ++i)
+                  {
+                      auto& s = knob[i];
+                      s.setSliderStyle (juce::Slider::RotaryHorizontalVerticalDrag);
+                      s.setTextBoxStyle (juce::Slider::TextBoxBelow, true, 50, 16);
+                      s.setRange (k[i].min, k[i].max, 1.0);
+                      s.setDoubleClickReturnValue (true, k[i].def);
+                      s.setWantsKeyboardFocus (false);
+                      s.setMouseClickGrabsKeyboardFocus (false);
+                      const char* leaf = k[i].path;
+                      s.onValueChange = [this, i, leaf] { val[current()][i] = (int) knob[i].getValue(); send (leaf, val[current()][i]); };
+                      s.onDragEnd = [this, i, leaf]
+                      {
+                          zynLog (("UI: voice " + juce::String (current() + 1) + " " + leaf + " = " + juce::String (val[current()][i])).toRawUTF8());
+                      };
+                      name[i].setText (k[i].name, juce::dontSendNotification);
+                      name[i].setJustificationType (juce::Justification::centred);
+                      addAndMakeVisible (name[i]);
+                      addAndMakeVisible (s);
+                  }
+                  for (int i = 0; i < numSwitches; ++i)
+                  {
+                      sw[i].setButtonText (swName[i]);
+                      sw[i].setWantsKeyboardFocus (false);
+                      sw[i].setMouseClickGrabsKeyboardFocus (false);
+                      const char* leaf = swPath[i];
+                      sw[i].onClick = [this, i, leaf] { on[current()][i] = sw[i].getToggleState(); send (leaf, on[current()][i] ? 1 : 0); };
+                      addAndMakeVisible (sw[i]);
+                  }
+                  wave.addItemList ({ "Sound", "White noise", "Pink noise", "DC" }, 1);
+                  wave.onChange = [this] { type[current()] = wave.getSelectedId() - 1; send ("Type", type[current()]); };
+                  voice.setSelectedId (1, juce::dontSendNotification);
+                  voice.onChange = [this] { show(); };
+                  for (auto* c : { &voice, &wave })
+                  {
+                      c->setWantsKeyboardFocus (false);
+                      c->setMouseClickGrabsKeyboardFocus (false);
+                      addAndMakeVisible (c);
+                  }
+                  show();
+              }
+
+              void paint (juce::Graphics& g) override { g.fillAll (juce::Colour (0xff101c48)); }
+
+              void resized() override
+              {
+                  voice.setBounds (12, 10, 120, 26);
+                  sw[0].setBounds (146, 10, 100, 26);
+                  wave.setBounds (260, 10, 130, 26);
+                  sw[1].setBounds (410, 10, 170, 26);
+                  sw[2].setBounds (590, 10, 120, 26);
+                  for (int i = 0; i < numKnobs; ++i)
+                  {
+                      const int x = 12 + (i % 10) * 90, yy = 60 + (i / 10) * 130;
+                      name[i].setBounds (x, yy, 80, 16);
+                      knob[i].setBounds (x, yy + 18, 80, 90);
+                  }
+              }
+
+          private:
+              int current() const { return juce::jmax (0, voice.getSelectedId() - 1); }
+
+              void send (const char* leaf, int value)
+              {
+                  const auto path = "/part0/kit0/adpars/VoicePar" + juce::String (current()) + "/" + leaf;
+                  if (engine) engine->setParam (path.toRawUTF8(), value);
+              }
+
+              void show()   // put the chosen voice's values on screen without sending them
+              {
+                  const int v = current();
+                  for (int i = 0; i < numKnobs; ++i)   knob[i].setValue (val[v][i], juce::dontSendNotification);
+                  for (int i = 0; i < numSwitches; ++i) sw[i].setToggleState (on[v][i], juce::dontSendNotification);
+                  wave.setSelectedId (type[v] + 1, juce::dontSendNotification);
+              }
+
+              std::unique_ptr<ZynEngine>& engine;
+              int val[8][numKnobs] = {}, type[8] = {};
+              bool on[8][numSwitches] = {};
+              juce::ComboBox voice, wave;
+              juce::ToggleButton sw[numSwitches];
+              juce::Slider knob[numKnobs];
+              juce::Label name[numKnobs];
+          };
+
+          //==============================================================================
           class MainComponent : public juce::Component,
                                 public juce::AudioIODeviceCallback
           {
@@ -639,6 +753,15 @@ jobs:
                       toggle[i].onClick = [this, i, path] { if (engine) engine->setParam (path, toggle[i].getToggleState() ? 1 : 0); };
                       addAndMakeVisible (toggle[i]);
                   }
+                  addChildComponent (voices);
+                  for (auto* b : { &globalTab, &voiceTab })
+                  {
+                      b->setWantsKeyboardFocus (false);
+                      b->setMouseClickGrabsKeyboardFocus (false);
+                      addAndMakeVisible (b);
+                  }
+                  globalTab.onClick = [this] { voices.setVisible (false); };
+                  voiceTab.onClick  = [this] { voices.setVisible (true); voices.toFront (false); };
                   const char* titles[] = { "AMPLITUDE", "FREQUENCY  (and Part)", "FILTER" };
                   for (int i = 0; i < 3; ++i)
                   {
@@ -675,7 +798,7 @@ jobs:
                   deviceManager.addAudioCallback (this);
                   zynLog ("MainComponent: audio callback added, constructor finished");
 
-                  status.setText ("ZYNNM XT JUCE J3  -  engine running at " + juce::String (sampleRate)
+                  status.setText ("ZYNNM XT JUCE J4  -  engine running at " + juce::String (sampleRate)
                                   + " Hz.  Click the keys or press A W S E D F T G Y H U J K."
                                   + (err.isNotEmpty() ? "  Audio problem: " + err : juce::String()),
                                   juce::dontSendNotification);
@@ -716,6 +839,9 @@ jobs:
                   toggle[0].setBounds (bar.removeFromLeft (80));
                   toggle[1].setBounds (bar);
                   keyboard.setBounds (r.reduced (8));
+                  voices.setBounds (0, title[0].getY(), getWidth(), keyboard.getY() - title[0].getY());
+                  globalTab.setBounds (8, 8, 80, 24);
+                  voiceTab.setBounds (92, 8, 80, 24);
               }
 
               void paint (juce::Graphics& g) override { g.fillAll (juce::Colour (0xff0b1020)); }
@@ -774,6 +900,8 @@ jobs:
               juce::ComboBox filterType;
               juce::Label title[3];
               EnvGraph graph;
+              VoicePage voices { engine };
+              juce::TextButton globalTab { "GLOBAL" }, voiceTab { "VOICES" };
               juce::ComboBox menu[6];
               juce::Label menuName[6], coarseName;
               juce::Slider coarse;
@@ -803,13 +931,13 @@ jobs:
           class ZynApp : public juce::JUCEApplication
           {
           public:
-              const juce::String getApplicationName() override    { return "ZYNNM XT JUCE J3"; }
+              const juce::String getApplicationName() override    { return "ZYNNM XT JUCE J4"; }
               const juce::String getApplicationVersion() override { return "0.0.1"; }
 
               void initialise (const juce::String&) override
               {
                   zynLogInit (juce::File::getSpecialLocation (juce::File::currentExecutableFile)
-                                  .getSiblingFile ("zynnm-j3-log.txt").getFullPathName().toRawUTF8());
+                                  .getSiblingFile ("zynnm-j4-log.txt").getFullPathName().toRawUTF8());
                   zynLog ("app: initialise");
 
                   std::signal (SIGSEGV, onSignal);
@@ -852,7 +980,7 @@ jobs:
           MAIN_EOF
           cat > CMakeLists.txt <<'CMAKE_EOF'
           cmake_minimum_required(VERSION 3.15)
-          project(ZynJuceJ3 VERSION 0.0.1 LANGUAGES C CXX)
+          project(ZynJuceJ4 VERSION 0.0.1 LANGUAGES C CXX)
 
           set(CMAKE_CXX_STANDARD 14)
           set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -866,13 +994,13 @@ jobs:
           #   MINGW_PREFIX  e.g. C:/msys64/mingw32
           add_subdirectory("${JUCE_DIR}" juce)
 
-          juce_add_gui_app(ZynJuceJ3
-              PRODUCT_NAME "ZYNNM XT JUCE J3"
+          juce_add_gui_app(ZynJuceJ4
+              PRODUCT_NAME "ZYNNM XT JUCE J4"
               COMPANY_NAME "ZYNNM")
 
-          juce_generate_juce_header(ZynJuceJ3)
+          juce_generate_juce_header(ZynJuceJ4)
 
-          target_sources(ZynJuceJ3 PRIVATE Main.cpp ZynEngine.cpp)
+          target_sources(ZynJuceJ4 PRIVATE Main.cpp ZynEngine.cpp)
 
           # engine headers are only visible to ZynEngine.cpp
           set_source_files_properties(ZynEngine.cpp PROPERTIES
@@ -880,7 +1008,7 @@ jobs:
           set_property(SOURCE ZynEngine.cpp APPEND PROPERTY INCLUDE_DIRECTORIES
               "${ZYN_ROOT}/src" "${ZYN_BUILD}/src" "${ZYN_ROOT}/rtosc/include")
 
-          target_compile_definitions(ZynJuceJ3 PRIVATE
+          target_compile_definitions(ZynJuceJ4 PRIVATE
               JUCE_WEB_BROWSER=0
               JUCE_USE_CURL=0
               JUCE_USE_DIRECTWRITE=0
@@ -888,7 +1016,7 @@ jobs:
               JUCE_ASIO=0
               JUCE_STRICT_REFCOUNTEDPOINTER=1)
 
-          target_link_libraries(ZynJuceJ3 PRIVATE
+          target_link_libraries(ZynJuceJ4 PRIVATE
               juce::juce_gui_basics
               juce::juce_audio_devices
               -Wl,--start-group ${ZYN_LIBS} -Wl,--end-group
@@ -900,7 +1028,7 @@ jobs:
               comdlg32 gdi32 wininet rpcrt4 comctl32 user32 shell32 advapi32 kernel32
               psapi dbghelp winpthread)
 
-          target_link_options(ZynJuceJ3 PRIVATE -static -static-libgcc -static-libstdc++ -mstackrealign)
+          target_link_options(ZynJuceJ4 PRIVATE -static -static-libgcc -static-libstdc++ -mstackrealign)
           CMAKE_EOF
       - name: Build the JUCE program
         run: |
@@ -917,7 +1045,7 @@ jobs:
           print(";".join(sorted(set(defs))))
           DEFEOF
           echo "engine definitions: $(cat zyn-defs.txt)"
-          cmake -S juce-j3 -B build-juce -G Ninja -DCMAKE_BUILD_TYPE=Release \
+          cmake -S juce-j4 -B build-juce -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
             -DCMAKE_CXX_FLAGS="-include cstdint -mstackrealign -D_WIN32_WINNT=0x0601 -DWINVER=0x0601" \
             -DCMAKE_C_FLAGS="-mstackrealign -D_WIN32_WINNT=0x0601 -DWINVER=0x0601" \
@@ -941,7 +1069,7 @@ jobs:
         run: |
           mkdir -p out
           # the real program lives in the *_artefacts folder (other .exe files are CMake test programs)
-          EXE=$(find build-juce -path '*ZynJuceJ3_artefacts*' -name '*.exe' | head -n 1)
+          EXE=$(find build-juce -path '*ZynJuceJ4_artefacts*' -name '*.exe' | head -n 1)
           echo "chosen program: $EXE"
           echo "all exe files found:"; find build-juce -name '*.exe' -exec ls -la {} \;
           # copy every non-system DLL a file needs (and what those DLLs need) next to the exe
@@ -956,11 +1084,11 @@ jobs:
             done
           }
           if [ -n "$EXE" ]; then
-            cp "$EXE" out/ZYNNM-XT-JUCE-J3.exe
-            echo "===== chosen exe ====="; ls -la out/ZYNNM-XT-JUCE-J3.exe
+            cp "$EXE" out/ZYNNM-XT-JUCE-J4.exe
+            echo "===== chosen exe ====="; ls -la out/ZYNNM-XT-JUCE-J4.exe
             echo "===== DLLs the exe needs (Windows system DLLs are fine) ====="
-            objdump -p out/ZYNNM-XT-JUCE-J3.exe | grep "DLL Name" | tee out/dlls-needed.txt
-            copydeps out/ZYNNM-XT-JUCE-J3.exe out
+            objdump -p out/ZYNNM-XT-JUCE-J4.exe | grep "DLL Name" | tee out/dlls-needed.txt
+            copydeps out/ZYNNM-XT-JUCE-J4.exe out
           else
             echo "no exe was produced"
           fi
@@ -968,5 +1096,5 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: zynnm-xt-juce-j3
+          name: zynnm-xt-juce-j4
           path: out/

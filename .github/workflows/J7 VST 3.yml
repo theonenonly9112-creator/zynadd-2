@@ -242,6 +242,7 @@ jobs:
               zynLog ("ZynEngine: starting middleware thread");
               impl->worker  = std::thread ([this]
               {
+                  bool padMade = false;
                   while (impl->running)
                   {
                       std::map<std::string, int> changes;
@@ -249,7 +250,12 @@ jobs:
                           std::lock_guard<std::mutex> lock (impl->queueLock);
                           changes.swap (impl->queue);
                       }
+                      for (int pass = 0; pass < 2; ++pass)   // rebuild requests go after all settings
                       for (const auto& c : changes)
+                          if ((c.first.find ("/prepare") != std::string::npos) != (pass == 1)) continue;
+                          else if (c.first.find ("Ppadenabled") != std::string::npos && c.second) { padMade = true; impl->middleware->transmitMsg (c.first.c_str(), "T"); }
+                          else if (! padMade && c.first.find ("/padpars/") != std::string::npos) continue;   // PADsynth not created yet
+                          else
                           if (c.first.find ("/prepare") != std::string::npos)   // rebuild the waveform
                               impl->middleware->transmitMsg (c.first.c_str(), "");
                           else if (c.first.find ("PStereo") != std::string::npos || c.first.find ("Hrandgrouping") != std::string::npos
@@ -403,7 +409,7 @@ jobs:
           mkdir -p plugin out
           cd plugin
           cat > Plugin.cpp <<'PL_EOF'
-          // J9 VST3: the standalone screens inside the plugin. Sound engine = ZynEngine.dll.
+          // J10 VST3: the standalone screens inside the plugin. Sound engine = ZynEngine.dll.
           #include <JuceHeader.h>
           #include <map>
           #include <cstring>
@@ -1076,6 +1082,173 @@ jobs:
               juce::ToggleButton sw[numSw];
           };
 
+          // PADsynth: the sound is computed into wavetables, so changes need APPLY.
+          class PadPage : public juce::Component
+          {
+              struct K { const char* name; const char* path; int def, max, min; };
+              struct C { const char* name; const char* path; const char* items; int def; };
+              static constexpr int numKnobs = 18, numMenus = 5, num = 32;
+
+          public:
+              PadPage (std::unique_ptr<ZynEngine>& e) : engine (e)
+              {
+                  setOpaque (true);
+                  static const K k[numKnobs] = {
+                      {"Volume","PVolume",90,127,0}, {"Pan","PPanning",64,127,0}, {"Vel.Sns","PAmpVelocityScaleFunction",64,127,0},
+                      {"Octave","octave",0,7,-8}, {"Coarse","coarsedetune",0,63,-64}, {"Detune","PDetune",8192,16383,0},
+                      {"Attack","AmpEnvelope/PA_dt",0,127,0}, {"Decay","AmpEnvelope/PD_dt",40,127,0},
+                      {"Sustain","AmpEnvelope/PS_val",127,127,0}, {"Release","AmpEnvelope/PR_dt",25,127,0},
+                      {"Cutoff","GlobalFilter/Pfreq",94,127,0}, {"Reson.","GlobalFilter/Pq",40,127,0},
+                      {"Bandwidth","Pbandwidth",500,1000,0}, {"Width","Php.width",127,127,0}, {"Peak","Php.base.par1",80,127,0},
+                      {"Multiply","Php.freqmult",0,127,0}, {"Modulate","Php.modulator.par1",0,127,0}, {"Spread","Phrpos.par1",0,255,0} };
+                  static const C c[numMenus] = {
+                      {"Mode","Pmode","Bandwidth,Discrete,Continuous",0},
+                      {"Profile","Php.base.type","Gaussian,Rectangle,Double exp",0},
+                      {"Overtones","Phrpos.type","Harmonic,Shift up,Shift low,Power up,Power low,Sine,Power,Shift",0},
+                      {"Quality","Pquality.samplesize","16k,32k,64k,128k,256k,512k,1M",3},
+                      {"Base shape","oscilgen/Pcurrentbasefunc","Sine,Triangle,Pulse,Saw,Power,Gauss,Diode,Abs sine,Pulse sine,Stretch sine,Chirp,Abs stretch sine,Chebyshev,Square,Spike,Circle",0} };
+
+                  for (int i = 0; i < numKnobs; ++i)
+                  {
+                      leaf[i] = k[i].path;
+                      val[i] = kdef[i] = k[i].def;
+                      setup (knob[i], juce::Slider::RotaryHorizontalVerticalDrag, k[i].min, k[i].max, k[i].def);
+                      knob[i].setTextBoxStyle (juce::Slider::TextBoxBelow, true, 50, 16);
+                      knob[i].onValueChange = [this, i] { val[i] = (int) knob[i].getValue(); send (leaf[i], val[i]); };
+                      name[i].setText (k[i].name, juce::dontSendNotification);
+                      name[i].setJustificationType (juce::Justification::centred);
+                      addAndMakeVisible (name[i]);
+                  }
+                  for (int i = 0; i < numMenus; ++i)
+                  {
+                      mleaf[i] = c[i].path;
+                      mval[i] = mdef[i] = c[i].def;
+                      menu[i].addItemList (juce::StringArray::fromTokens (c[i].items, ",", ""), 1);
+                      menu[i].setWantsKeyboardFocus (false);
+                      menu[i].setMouseClickGrabsKeyboardFocus (false);
+                      menu[i].onChange = [this, i] { mval[i] = menu[i].getSelectedId() - 1; send (mleaf[i], mval[i]); };
+                      mname[i].setText (c[i].name, juce::dontSendNotification);
+                      addAndMakeVisible (menu[i]);
+                      addAndMakeVisible (mname[i]);
+                  }
+                  for (int h = 0; h < num; ++h)
+                  {
+                      mag[h] = h == 0 ? 127 : 64;
+                      setup (magS[h], juce::Slider::LinearVertical, 0, 127, mag[h]);
+                      magS[h].onValueChange = [this, h]
+                      {
+                          mag[h] = (int) magS[h].getValue();
+                          send (("oscilgen/magnitude" + juce::String (h)).toRawUTF8(), mag[h]);
+                      };
+                  }
+                  enable.setButtonText ("PADsynth on");
+                  apply.setButtonText ("APPLY CHANGES");
+                  for (auto* b : { static_cast<juce::Button*> (&enable), static_cast<juce::Button*> (&apply) })
+                  {
+                      b->setWantsKeyboardFocus (false);
+                      b->setMouseClickGrabsKeyboardFocus (false);
+                      addAndMakeVisible (b);
+                  }
+                  enable.onClick = [this]
+                  {
+                      on = enable.getToggleState();
+                      if (engine) engine->setParam ("/part0/kit0/Ppadenabled", on ? 1 : 0);
+                      if (on) { sendChanged(); rebuild(); }
+                  };
+                  apply.onClick = [this] { rebuild(); };
+                  show();
+              }
+
+              void load (const std::map<juce::String, int>& saved)
+              {
+                  const juce::String root ("/part0/kit0/padpars/");
+                  fetch (saved, "/part0/kit0/Ppadenabled", on);
+                  for (int i = 0; i < numKnobs; ++i) fetch (saved, root + leaf[i], val[i]);
+                  for (int i = 0; i < numMenus; ++i) fetch (saved, root + mleaf[i], mval[i]);
+                  for (int h = 0; h < num; ++h)      fetch (saved, root + "oscilgen/magnitude" + juce::String (h), mag[h]);
+                  show();
+              }
+
+              void paint (juce::Graphics& g) override
+              {
+                  g.fillAll (juce::Colour (0xff101c48));
+                  g.setColour (juce::Colours::white);
+                  g.setFont (13.0f);
+                  g.drawText ("Bandwidth, shape and overtone changes are heard after APPLY CHANGES", 320, 6, 640, 26, juce::Justification::left);
+                  g.drawText ("BASE HARMONICS (1 to 32, middle = off)", 12, 250, 400, 16, juce::Justification::left);
+              }
+
+              void resized() override
+              {
+                  enable.setBounds (12, 6, 130, 26);
+                  apply.setBounds (150, 6, 150, 26);
+                  for (int i = 0; i < numKnobs; ++i)
+                  {
+                      const int x = 8 + (i % 12) * 80, y = i < 12 ? 38 : 142;
+                      name[i].setBounds (x, y, 76, 16);
+                      knob[i].setBounds (x, y + 16, 76, 84);
+                  }
+                  for (int i = 0; i < numMenus; ++i)
+                  {
+                      const int x = 496 + (i % 3) * 158, y = i < 3 ? 144 : 196;
+                      mname[i].setBounds (x, y, 150, 18);
+                      menu[i].setBounds (x, y + 19, 150, 24);
+                  }
+                  for (int h = 0; h < num; ++h)
+                      magS[h].setBounds (12 + h * 30, 268, 26, juce::jmax (60, getHeight() - 272));
+              }
+
+          private:
+              void setup (juce::Slider& s, juce::Slider::SliderStyle style, int lo, int hi, int def)
+              {
+                  s.setSliderStyle (style);
+                  s.setTextBoxStyle (juce::Slider::NoTextBox, true, 0, 0);
+                  s.setRange (lo, hi, 1.0);
+                  s.setDoubleClickReturnValue (true, def);
+                  s.setWantsKeyboardFocus (false);
+                  s.setMouseClickGrabsKeyboardFocus (false);
+                  addAndMakeVisible (s);
+              }
+
+              void send (const char* what, int value)   // nothing exists in the engine until PADsynth is on
+              {
+                  if (on && engine) engine->setParam ((juce::String ("/part0/kit0/padpars/") + what).toRawUTF8(), value);
+              }
+
+              void sendChanged()
+              {
+                  for (int i = 0; i < numKnobs; ++i) if (val[i] != kdef[i])  send (leaf[i], val[i]);
+                  for (int i = 0; i < numMenus; ++i) if (mval[i] != mdef[i]) send (mleaf[i], mval[i]);
+                  for (int h = 0; h < num; ++h)
+                      if (mag[h] != (h == 0 ? 127 : 64)) send (("oscilgen/magnitude" + juce::String (h)).toRawUTF8(), mag[h]);
+              }
+
+              void rebuild()
+              {
+                  send ("oscilgen/prepare", 0);
+                  send ("prepare", 0);
+              }
+
+              void show()
+              {
+                  enable.setToggleState (on, juce::dontSendNotification);
+                  for (int i = 0; i < numKnobs; ++i) knob[i].setValue (val[i], juce::dontSendNotification);
+                  for (int i = 0; i < numMenus; ++i) menu[i].setSelectedId (mval[i] + 1, juce::dontSendNotification);
+                  for (int h = 0; h < num; ++h)      magS[h].setValue (mag[h], juce::dontSendNotification);
+              }
+
+              std::unique_ptr<ZynEngine>& engine;
+              bool on = false;
+              int val[numKnobs] = {}, kdef[numKnobs] = {}, mval[numMenus] = {}, mdef[numMenus] = {}, mag[num] = {};
+              const char* leaf[numKnobs] = {};
+              const char* mleaf[numMenus] = {};
+              juce::ToggleButton enable;
+              juce::TextButton apply;
+              juce::ComboBox menu[numMenus];
+              juce::Slider knob[numKnobs], magS[num];
+              juce::Label name[numKnobs], mname[numMenus];
+          };
+
           class ZynScreen : public juce::Component
           {
           public:
@@ -1151,16 +1324,21 @@ jobs:
                   }
                   addChildComponent (oscil);
                   addChildComponent (subPage);
+                  addChildComponent (padPage);
+                  padTab.setWantsKeyboardFocus (false);
+                  padTab.setMouseClickGrabsKeyboardFocus (false);
+                  addAndMakeVisible (padTab);
+                  padTab.onClick = [this] { voices.setVisible (false); oscil.setVisible (false); subPage.setVisible (false); padPage.setVisible (true); padPage.toFront (false); };
                   subTab.setWantsKeyboardFocus (false);
                   subTab.setMouseClickGrabsKeyboardFocus (false);
                   addAndMakeVisible (subTab);
-                  subTab.onClick = [this] { voices.setVisible (false); oscil.setVisible (false); subPage.setVisible (true); subPage.toFront (false); };
+                  subTab.onClick = [this] { padPage.setVisible (false); voices.setVisible (false); oscil.setVisible (false); subPage.setVisible (true); subPage.toFront (false); };
                   oscilTab.setWantsKeyboardFocus (false);
                   oscilTab.setMouseClickGrabsKeyboardFocus (false);
                   addAndMakeVisible (oscilTab);
-                  globalTab.onClick = [this] { subPage.setVisible (false); voices.setVisible (false); oscil.setVisible (false); };
-                  voiceTab.onClick  = [this] { subPage.setVisible (false); oscil.setVisible (false); voices.setVisible (true); voices.toFront (false); };
-                  oscilTab.onClick  = [this] { subPage.setVisible (false); voices.setVisible (false); oscil.setVisible (true); oscil.toFront (false); };
+                  globalTab.onClick = [this] { padPage.setVisible (false); subPage.setVisible (false); voices.setVisible (false); oscil.setVisible (false); };
+                  voiceTab.onClick  = [this] { padPage.setVisible (false); subPage.setVisible (false); oscil.setVisible (false); voices.setVisible (true); voices.toFront (false); };
+                  oscilTab.onClick  = [this] { padPage.setVisible (false); subPage.setVisible (false); voices.setVisible (false); oscil.setVisible (true); oscil.toFront (false); };
                   const char* titles[] = { "AMPLITUDE", "FREQUENCY  (and Part)", "FILTER" };
                   for (int i = 0; i < 3; ++i)
                   {
@@ -1172,7 +1350,7 @@ jobs:
                   status.setColour (juce::Label::textColourId, juce::Colour (0xff1fd18a));
                   setSize (980, 580);
 
-                  status.setText ("ZYNNM XT J9", juce::dontSendNotification);
+                  status.setText ("ZYNNM XT J10", juce::dontSendNotification);
                   setSize (980, 580);
               }
 
@@ -1183,6 +1361,7 @@ jobs:
                   voices.load (saved);
                   oscil.load (saved);
                   subPage.load (saved);
+                  padPage.load (saved);
                   int v = filterType.getSelectedId() - 1;
                   fetch (saved, ADG "GlobalFilter/Ptype", v);
                   filterType.setSelectedId (v + 1, juce::dontSendNotification);
@@ -1237,8 +1416,10 @@ jobs:
                   oscilTab.setBounds (176, 8, 80, 24);
                   oscil.setBounds (voices.getBounds());
                   subPage.setBounds (voices.getBounds());
+                  padPage.setBounds (voices.getBounds());
+                  padTab.setBounds (344, 8, 80, 24);
                   subTab.setBounds (260, 8, 80, 24);
-                  status.setBounds (348, 0, getWidth() - 356, status.getBottom());
+                  status.setBounds (432, 0, getWidth() - 440, status.getBottom());
               }
 
               void paint (juce::Graphics& g) override { g.fillAll (juce::Colour (0xff0b1020)); }
@@ -1257,9 +1438,11 @@ jobs:
               VoicePage voices { engine };
               OscilPage oscil { engine };
               SubPage subPage { engine };
+              PadPage padPage { engine };
+              juce::TextButton padTab { "PAD" };
               juce::TextButton subTab { "SUB" };
               juce::TextButton oscilTab { "OSCIL" };
-              juce::TextButton globalTab { "GLOBAL" }, voiceTab { "VOICES" };
+              juce::TextButton globalTab { "ADD" }, voiceTab { "VOICES" };
               juce::ComboBox menu[6];
               juce::Label menuName[6], coarseName;
               juce::Slider coarse;
@@ -1309,7 +1492,7 @@ jobs:
                   set     = reinterpret_cast<decltype (set)>     (dll->getFunction ("zyn_set"));
                   midi    = reinterpret_cast<decltype (midi)>    (dll->getFunction ("zyn_midi"));
                   ok = logInit && create && destroy && render && set && midi;
-                  if (ok) logInit (juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("zynnm-j9-log.txt").getFullPathName().toRawUTF8());
+                  if (ok) logInit (juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("zynnm-j10-log.txt").getFullPathName().toRawUTF8());
               }
           };
 
@@ -1506,5 +1689,5 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: zynnm-xt-j9-vst3
+          name: zynnm-xt-j10-vst3
           path: out/

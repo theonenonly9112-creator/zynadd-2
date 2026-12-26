@@ -1,6 +1,6 @@
-name: ZYNNM XT JUCE J6 (Windows 32-bit)
+name: ZYNNM XT JUCE J5 (Windows 32-bit)
 
-# J6 = J4 plus the oscillator editor tab.
+# J6 = VST3: engine DLL (MinGW) + plugin shell (MSVC).
 # Opens a JUCE window that plays the ZynAddSubFX sound engine.
 # Needs zynaddsubfx-3.0.3-bluegreen-theme.tar.bz2 in the repository root (same file as stage 23).
 
@@ -9,7 +9,7 @@ on:
 
 jobs:
   build:
-    runs-on: windows-latest
+    runs-on: windows-2022
     timeout-minutes: 90
     defaults:
       run:
@@ -40,7 +40,7 @@ jobs:
           curl -fLO https://www.fftw.org/fftw-3.3.10.tar.gz
           tar xzf fftw-3.3.10.tar.gz && cd fftw-3.3.10
           ./configure --prefix=/mingw32 --enable-shared --enable-static --with-our-malloc --disable-fortran
-          make -j6 && make install
+          make -j5 && make install
       - name: Build mxml
         run: |
           cd $HOME/deps
@@ -69,7 +69,7 @@ jobs:
           curl -fLO https://github.com/radarsat1/liblo/releases/download/0.32/liblo-0.32.tar.gz
           tar xzf liblo-0.32.tar.gz && cd liblo-0.32
           ./configure --prefix=/mingw32 --enable-shared --enable-static --disable-tests --disable-examples --disable-tools
-          make -j6 && make install
+          make -j5 && make install
       - name: Get JUCE 6.0.8
         run: |
           git clone --depth 1 --branch 6.0.8 https://github.com/juce-framework/JUCE.git $HOME/JUCE
@@ -116,11 +116,13 @@ jobs:
           tail -n 15 ../../engine-build.log
           echo "ninja exit code: $STATUS"
           exit $STATUS
-      - name: Write the J6 program
+      - name: Build ZynEngine.dll (MinGW)
         run: |
-          mkdir -p juce-j6
-          cd juce-j6
-          cat > ZynEngine.h <<'ZYNH_EOF'
+          set -o pipefail
+          set -e
+          mkdir -p engine-dll out
+          cd engine-dll
+          cat > ZynEngine.h <<'H_EOF'
           // ZynEngine.h - a tiny wrapper around the ZynAddSubFX sound engine.
           // It includes NO engine headers, so JUCE code can use it without name clashes.
           #pragma once
@@ -150,8 +152,8 @@ jobs:
               ZynEngine (const ZynEngine&) = delete;
               ZynEngine& operator= (const ZynEngine&) = delete;
           };
-          ZYNH_EOF
-          cat > ZynEngine.cpp <<'ZYNCPP_EOF'
+          H_EOF
+          cat > ZynEngine.cpp <<'CPP_EOF'
           // ZynEngine.cpp - starts the ZynAddSubFX engine inside our own program.
           // Pattern copied from src/Plugin/ZynAddSubFX/ZynAddSubFX.cpp (the DPF plugin).
           #include "ZynEngine.h"
@@ -175,7 +177,7 @@ jobs:
           #include <utility>
 
           // ---- diary file ----
-          static char g_logPath[1024] = "zynnm-j6-log.txt";
+          static char g_logPath[1024] = "zynnm-j5-log.txt";
 
           void zynLogInit (const char* path)
           {
@@ -323,53 +325,192 @@ jobs:
                   default: break;
               }
           }
-          ZYNCPP_EOF
-          cat > Plugin.cpp <<'MAIN_EOF'
-          // Plugin.cpp - J6: can this compiler build a VST3 that plays the engine in FL Studio?
-          #include <JuceHeader.h>
+          CPP_EOF
+          cat > capi.cpp <<'API_EOF'
+          // C doorway, so a plugin built with another compiler can use the engine.
           #include "ZynEngine.h"
+          #define API extern "C" __declspec(dllexport)
+          API void zyn_log_init (const char* p)                      { zynLogInit (p); }
+          API void* zyn_create (int rate, int buffer)                { try { return new ZynEngine (rate, buffer); } catch (...) { return nullptr; } }
+          API void zyn_destroy (void* e)                             { delete static_cast<ZynEngine*> (e); }
+          API void zyn_render (void* e, float* l, float* r, int n)   { static_cast<ZynEngine*> (e)->render (l, r, n); }
+          API void zyn_set (void* e, const char* path, int v)        { static_cast<ZynEngine*> (e)->setParam (path, v); }
+          API void zyn_midi (void* e, const unsigned char* d, int n) { static_cast<ZynEngine*> (e)->midi (d, n); }
+          API_EOF
+          cat > CMakeLists.txt <<'CM_EOF'
+          cmake_minimum_required(VERSION 3.15)
+          project(ZynEngineDll CXX)
+          set(CMAKE_CXX_STANDARD 14)
+          add_library(ZynEngine SHARED ZynEngine.cpp capi.cpp)
+          set_target_properties(ZynEngine PROPERTIES PREFIX "")
+          target_compile_definitions(ZynEngine PRIVATE ${ZYN_DEFS})
+          target_include_directories(ZynEngine PRIVATE "${ZYN_ROOT}/src" "${ZYN_BUILD}/src" "${ZYN_ROOT}/rtosc/include")
+          target_link_libraries(ZynEngine PRIVATE -Wl,--start-group ${ZYN_LIBS} -Wl,--end-group
+              ${MINGW_PREFIX}/lib/libfftw3.a ${MINGW_PREFIX}/lib/libmxml.a ${MINGW_PREFIX}/lib/liblo.a ${MINGW_PREFIX}/lib/libz.a
+              ws2_32 iphlpapi winmm ole32 uuid shlwapi psapi dbghelp winpthread)
+          target_link_options(ZynEngine PRIVATE -static -static-libgcc -static-libstdc++ -mstackrealign)
+          CM_EOF
+          cd ..
+          ROOT=$(cygpath -m "$PWD")
+          ENG="$ROOT/zynaddsubfx-3.0.3/build-engine"
+          ZYN_LIBS=$(find "$ENG" -name '*.a' -exec cygpath -m {} \; | sort | tr '\n' ';')
+          ZYN_DEFS=$(python3 - <<'DEF_EOF'
+          import json, re
+          cc = json.load(open("zynaddsubfx-3.0.3/build-engine/compile_commands.json"))
+          cmd = next(e["command"] for e in cc if e["file"].endswith("Master.cpp"))
+          print(";".join(sorted({t[2:] for t in cmd.split() if re.fullmatch(r"-D[A-Za-z_0-9]+(=[A-Za-z_0-9]+)?", t)})))
+          DEF_EOF
+          )
+          cmake -S engine-dll -B build-dll -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+            -DCMAKE_CXX_FLAGS="-include cstdint -mstackrealign -D_WIN32_WINNT=0x0601 -DWINVER=0x0601" \
+            -DZYN_ROOT="$ROOT/zynaddsubfx-3.0.3" -DZYN_BUILD="$ENG" -DZYN_LIBS="$ZYN_LIBS" -DZYN_DEFS="$ZYN_DEFS" \
+            -DMINGW_PREFIX=$(cygpath -m /mingw32) 2>&1 | tee out/dll-cmake.log
+          ninja -C build-dll 2>&1 | tee out/dll-build.log
+          cp build-dll/ZynEngine.dll out/
+          objdump -p out/ZynEngine.dll | grep "DLL Name" | tee out/dlls-needed.txt
+      - name: Build the VST3 (MSVC)
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p plugin out
+          cd plugin
+          cat > Plugin.cpp <<'PL_EOF'
+          // J6 VST3 shell (built with MSVC). The sound engine lives in ZynEngine.dll (built with MinGW).
+          #include <JuceHeader.h>
+
+          struct Spec { const char* name; const char* path; int def; int max; };
+          static const Spec specs[] = {
+              {"Amp Volume", "/part0/kit0/adpars/GlobalPar/PVolume", 90, 127},
+              {"Amp Pan", "/part0/kit0/adpars/GlobalPar/PPanning", 64, 127},
+              {"Amp Vel.Sns", "/part0/kit0/adpars/GlobalPar/PAmpVelocityScaleFunction", 64, 127},
+              {"Amp P.Str", "/part0/kit0/adpars/GlobalPar/PPunchStrength", 0, 127},
+              {"Amp P.Time", "/part0/kit0/adpars/GlobalPar/PPunchTime", 60, 127},
+              {"Amp P.Strch", "/part0/kit0/adpars/GlobalPar/PPunchStretch", 64, 127},
+              {"Amp P.Vel", "/part0/kit0/adpars/GlobalPar/PPunchVelocitySensing", 72, 127},
+              {"Amp Attack", "/part0/kit0/adpars/GlobalPar/AmpEnvelope/PA_dt", 0, 127},
+              {"Amp Decay", "/part0/kit0/adpars/GlobalPar/AmpEnvelope/PD_dt", 40, 127},
+              {"Amp Sustain", "/part0/kit0/adpars/GlobalPar/AmpEnvelope/PS_val", 127, 127},
+              {"Amp Release", "/part0/kit0/adpars/GlobalPar/AmpEnvelope/PR_dt", 25, 127},
+              {"Amp LFO Spd", "/part0/kit0/adpars/GlobalPar/AmpLfo/Pfreq", 80, 127},
+              {"Amp LFO Dep", "/part0/kit0/adpars/GlobalPar/AmpLfo/Pintensity", 0, 127},
+              {"Amp LFO Dly", "/part0/kit0/adpars/GlobalPar/AmpLfo/Pdelay", 0, 127},
+              {"Freq Detune", "/part0/kit0/adpars/GlobalPar/PDetune", 8192, 16383},
+              {"Freq RelBW", "/part0/kit0/adpars/GlobalPar/PBandwidth", 64, 127},
+              {"Freq A.Value", "/part0/kit0/adpars/GlobalPar/FreqEnvelope/PA_val", 64, 127},
+              {"Freq Attack", "/part0/kit0/adpars/GlobalPar/FreqEnvelope/PA_dt", 50, 127},
+              {"Freq Release", "/part0/kit0/adpars/GlobalPar/FreqEnvelope/PR_dt", 60, 127},
+              {"Freq R.Value", "/part0/kit0/adpars/GlobalPar/FreqEnvelope/PR_val", 64, 127},
+              {"Freq LFO Spd", "/part0/kit0/adpars/GlobalPar/FreqLfo/Pfreq", 70, 127},
+              {"Freq LFO Dep", "/part0/kit0/adpars/GlobalPar/FreqLfo/Pintensity", 0, 127},
+              {"Freq LFO Dly", "/part0/kit0/adpars/GlobalPar/FreqLfo/Pdelay", 0, 127},
+              {"Part Vol", "/part0/Pvolume", 96, 127},
+              {"Part Pan", "/part0/Ppanning", 64, 127},
+              {"Filter Cutoff", "/part0/kit0/adpars/GlobalPar/GlobalFilter/Pfreq", 94, 127},
+              {"Filter Reson.", "/part0/kit0/adpars/GlobalPar/GlobalFilter/Pq", 40, 127},
+              {"Filter V.Amount", "/part0/kit0/adpars/GlobalPar/PFilterVelocityScale", 64, 127},
+              {"Filter V.Sense", "/part0/kit0/adpars/GlobalPar/PFilterVelocityScaleFunction", 64, 127},
+              {"Filter A.Value", "/part0/kit0/adpars/GlobalPar/FilterEnvelope/PA_val", 64, 127},
+              {"Filter Attack", "/part0/kit0/adpars/GlobalPar/FilterEnvelope/PA_dt", 40, 127},
+              {"Filter D.Value", "/part0/kit0/adpars/GlobalPar/FilterEnvelope/PD_val", 64, 127},
+              {"Filter Decay", "/part0/kit0/adpars/GlobalPar/FilterEnvelope/PD_dt", 70, 127},
+              {"Filter Release", "/part0/kit0/adpars/GlobalPar/FilterEnvelope/PR_dt", 60, 127},
+              {"Filter R.Value", "/part0/kit0/adpars/GlobalPar/FilterEnvelope/PR_val", 64, 127},
+              {"Filter LFO Spd", "/part0/kit0/adpars/GlobalPar/FilterLfo/Pfreq", 80, 127},
+              {"Filter LFO Dep", "/part0/kit0/adpars/GlobalPar/FilterLfo/Pintensity", 0, 127},
+              {"Filter LFO Dly", "/part0/kit0/adpars/GlobalPar/FilterLfo/Pdelay", 0, 127},
+          };
+
+          struct Engine   // the functions inside ZynEngine.dll
+          {
+              void (*logInit) (const char*) = nullptr;
+              void* (*create) (int, int) = nullptr;
+              void (*destroy) (void*) = nullptr;
+              void (*render) (void*, float*, float*, int) = nullptr;
+              void (*set) (void*, const char*, int) = nullptr;
+              void (*midi) (void*, const unsigned char*, int) = nullptr;
+              bool ok = false;
+
+              Engine()
+              {
+                  static auto* dll = new juce::DynamicLibrary();   // stays loaded on purpose
+                  const auto file = juce::File::getSpecialLocation (juce::File::currentExecutableFile).getSiblingFile ("ZynEngine.dll");
+                  if (dll->getNativeHandle() == nullptr && ! dll->open (file.getFullPathName())) return;
+                  logInit = reinterpret_cast<decltype (logInit)> (dll->getFunction ("zyn_log_init"));
+                  create  = reinterpret_cast<decltype (create)>  (dll->getFunction ("zyn_create"));
+                  destroy = reinterpret_cast<decltype (destroy)> (dll->getFunction ("zyn_destroy"));
+                  render  = reinterpret_cast<decltype (render)>  (dll->getFunction ("zyn_render"));
+                  set     = reinterpret_cast<decltype (set)>     (dll->getFunction ("zyn_set"));
+                  midi    = reinterpret_cast<decltype (midi)>    (dll->getFunction ("zyn_midi"));
+                  ok = logInit && create && destroy && render && set && midi;
+              }
+          };
 
           class ZynPlugin : public juce::AudioProcessor
           {
           public:
-              ZynPlugin() : juce::AudioProcessor (BusesProperties().withOutput ("Output", juce::AudioChannelSet::stereo(), true)) {}
+              ZynPlugin() : juce::AudioProcessor (BusesProperties().withOutput ("Output", juce::AudioChannelSet::stereo(), true))
+              {
+                  int i = 0;
+                  for (const auto& s : specs)   // every setting becomes an automatable plugin parameter
+                  {
+                      auto* p = new juce::AudioParameterInt ("p" + juce::String (i++), s.name, 0, s.max, s.def);
+                      addParameter (p);
+                      params.push_back (p);
+                      sent.push_back (s.def);
+                  }
+              }
+              ~ZynPlugin() override { close(); }
 
               void prepareToPlay (double sampleRate, int) override
               {
                   const int rate = (int) sampleRate;
                   if (engine && rate == currentRate) return;
-                  const auto log = juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("zynnm-j6-log.txt");
-                  zynLogInit (log.getFullPathName().toRawUTF8());
-                  engine.reset();
-                  engine = std::make_unique<ZynEngine> (rate, 128);
+                  close();
+                  if (! api.ok) return;
+                  api.logInit (juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("zynnm-j6-log.txt").getFullPathName().toRawUTF8());
+                  engine = api.create (rate, 128);
                   currentRate = rate;
+                  for (size_t i = 0; i < params.size(); ++i) sent[i] = specs[i].def;
               }
               void releaseResources() override {}
 
               void processBlock (juce::AudioBuffer<float>& audio, juce::MidiBuffer& midi) override
               {
                   audio.clear();
-                  if (! engine || audio.getNumChannels() < 2) return;
-                  float* left  = audio.getWritePointer (0);
-                  float* right = audio.getWritePointer (1);
+                  if (engine == nullptr || audio.getNumChannels() < 2) return;
+                  for (size_t i = 0; i < params.size(); ++i)   // pass on knob moves and automation
+                  {
+                      const int v = params[i]->get();
+                      if (v != sent[i]) { api.set (engine, specs[i].path, v); sent[i] = v; }
+                  }
+                  float* l = audio.getWritePointer (0);
+                  float* r = audio.getWritePointer (1);
                   const int total = audio.getNumSamples();
                   int done = 0;
-                  for (const auto m : midi)   // play each note at its exact place in the block
+                  for (const auto m : midi)
                   {
                       const int at = juce::jlimit (done, total, m.samplePosition);
-                      if (at > done) engine->render (left + done, right + done, at - done);
+                      if (at > done) api.render (engine, l + done, r + done, at - done);
                       done = at;
-                      engine->midi (m.data, m.numBytes);
+                      api.midi (engine, m.data, m.numBytes);
                   }
-                  if (total > done) engine->render (left + done, right + done, total - done);
+                  if (total > done) api.render (engine, l + done, r + done, total - done);
               }
 
-              bool isBusesLayoutSupported (const BusesLayout& l) const override
+              void getStateInformation (juce::MemoryBlock& out) override   // saved inside the FL project
               {
-                  return l.getMainOutputChannelSet() == juce::AudioChannelSet::stereo();
+                  juce::XmlElement xml ("ZYNNM");
+                  for (auto* p : params) xml.setAttribute (p->paramID, p->get());
+                  copyXmlToBinary (xml, out);
+              }
+              void setStateInformation (const void* data, int size) override
+              {
+                  if (auto xml = getXmlFromBinary (data, size))
+                      for (auto* p : params) *p = xml->getIntAttribute (p->paramID, p->get());
               }
 
-              juce::AudioProcessorEditor* createEditor() override;
+              bool isBusesLayoutSupported (const BusesLayout& l) const override { return l.getMainOutputChannelSet() == juce::AudioChannelSet::stereo(); }
+              juce::AudioProcessorEditor* createEditor() override    { return new juce::GenericAudioProcessorEditor (*this); }
               bool hasEditor() const override                        { return true; }
               const juce::String getName() const override            { return JucePlugin_Name; }
               bool acceptsMidi() const override                      { return true; }
@@ -380,139 +521,44 @@ jobs:
               void setCurrentProgram (int) override                  {}
               const juce::String getProgramName (int) override       { return {}; }
               void changeProgramName (int, const juce::String&) override {}
-              void getStateInformation (juce::MemoryBlock&) override {}
-              void setStateInformation (const void*, int) override   {}
 
           private:
-              std::unique_ptr<ZynEngine> engine;
+              void close() { if (engine) api.destroy (engine); engine = nullptr; }
+
+              Engine api;
+              void* engine = nullptr;
               int currentRate = 0;
+              std::vector<juce::AudioParameterInt*> params;
+              std::vector<int> sent;
           };
-
-          class ZynEditor : public juce::AudioProcessorEditor
-          {
-          public:
-              ZynEditor (juce::AudioProcessor& p) : juce::AudioProcessorEditor (p) { setSize (420, 120); }
-              void paint (juce::Graphics& g) override
-              {
-                  g.fillAll (juce::Colour (0xff101c48));
-                  g.setColour (juce::Colour (0xff1fd18a));
-                  g.setFont (16.0f);
-                  g.drawText ("ZYNNM XT J6 - VST3 test. Play from the piano roll.", getLocalBounds(), juce::Justification::centred);
-              }
-          };
-
-          juce::AudioProcessorEditor* ZynPlugin::createEditor() { return new ZynEditor (*this); }
 
           juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter() { return new ZynPlugin(); }
-          MAIN_EOF
-          cat > CMakeLists.txt <<'CMAKE_EOF'
+          PL_EOF
+          cat > CMakeLists.txt <<'CM_EOF'
           cmake_minimum_required(VERSION 3.15)
-          project(ZynJuceJ6 VERSION 0.0.1 LANGUAGES C CXX)
-
+          set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded")
+          project(ZynVst VERSION 0.0.6 LANGUAGES C CXX)
           set(CMAKE_CXX_STANDARD 14)
-          set(CMAKE_CXX_STANDARD_REQUIRED ON)
-
-          # passed in by the workflow:
-          #   JUCE_DIR   folder with JUCE 6.0.8
-          #   ZYN_ROOT   folder zynaddsubfx-3.0.3
-          #   ZYN_BUILD  engine build folder
-          #   ZYN_LIBS   list of engine static libraries (.a)
-          #   ZYN_DEFS   compile definitions copied from the engine build
-          #   MINGW_PREFIX  e.g. C:/msys64/mingw32
           add_subdirectory("${JUCE_DIR}" juce)
-
-          juce_add_plugin(ZynJuceJ6
-              PRODUCT_NAME "ZYNNM XT J6"
-              COMPANY_NAME "ZYNNM"
-              PLUGIN_MANUFACTURER_CODE Znnm
-              PLUGIN_CODE Zxt6
-              FORMATS VST3
-              IS_SYNTH TRUE
-              NEEDS_MIDI_INPUT TRUE
-              COPY_PLUGIN_AFTER_BUILD FALSE)
-
-          juce_generate_juce_header(ZynJuceJ6)
-
-          target_sources(ZynJuceJ6 PRIVATE Plugin.cpp ZynEngine.cpp)
-
-          # engine headers are only visible to ZynEngine.cpp
-          set_source_files_properties(ZynEngine.cpp PROPERTIES
-              COMPILE_DEFINITIONS "${ZYN_DEFS}")
-          set_property(SOURCE ZynEngine.cpp APPEND PROPERTY INCLUDE_DIRECTORIES
-              "${ZYN_ROOT}/src" "${ZYN_BUILD}/src" "${ZYN_ROOT}/rtosc/include")
-
-          target_compile_definitions(ZynJuceJ6 PRIVATE
-              JUCE_VST3_CAN_REPLACE_VST2=0
-              JUCE_WEB_BROWSER=0
-              JUCE_USE_CURL=0
-              JUCE_USE_DIRECTWRITE=0
-              JUCE_USE_WINRT_MIDI=0
-              JUCE_ASIO=0
-              JUCE_STRICT_REFCOUNTEDPOINTER=1)
-
-          target_link_libraries(ZynJuceJ6 PRIVATE
-              juce::juce_gui_basics
-              juce::juce_audio_utils
-              -Wl,--start-group ${ZYN_LIBS} -Wl,--end-group
-              ${MINGW_PREFIX}/lib/libfftw3.a
-              ${MINGW_PREFIX}/lib/libmxml.a
-              ${MINGW_PREFIX}/lib/liblo.a
-              ${MINGW_PREFIX}/lib/libz.a
-              ws2_32 iphlpapi winmm ole32 oleaut32 uuid setupapi shlwapi version imm32
-              comdlg32 gdi32 wininet rpcrt4 comctl32 user32 shell32 advapi32 kernel32
-              psapi dbghelp winpthread)
-
-          target_link_options(ZynJuceJ6 PUBLIC -static -static-libgcc -static-libstdc++ -mstackrealign)
-          CMAKE_EOF
-      - name: Build the JUCE program
-        run: |
-          set +e
-          ROOT=$(cygpath -m "$PWD")
-          ENG="$ROOT/zynaddsubfx-3.0.3/build-engine"
-          ZYN_LIBS=$(find "$ENG" -name '*.a' -exec cygpath -m {} \; | sort | tr '\n' ';')
-          echo "engine libraries: $ZYN_LIBS"
-          python3 - > zyn-defs.txt <<'DEFEOF'
-          import json, re
-          cc = json.load(open("zynaddsubfx-3.0.3/build-engine/compile_commands.json"))
-          cmd = next(e["command"] for e in cc if e["file"].endswith("Master.cpp"))
-          defs = [t[2:] for t in cmd.split() if re.fullmatch(r"-D[A-Za-z_0-9]+(=[A-Za-z_0-9]+)?", t)]
-          print(";".join(sorted(set(defs))))
-          DEFEOF
-          echo "engine definitions: $(cat zyn-defs.txt)"
-          cmake -S juce-j6 -B build-juce -G Ninja -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
-            -DCMAKE_CXX_FLAGS="-include cstdint -mstackrealign -D_WIN32_WINNT=0x0601 -DWINVER=0x0601" \
-            -DCMAKE_C_FLAGS="-mstackrealign -D_WIN32_WINNT=0x0601 -DWINVER=0x0601" \
-            -DJUCE_DIR=$(cygpath -m $HOME/JUCE) \
-            -DZYN_ROOT="$ROOT/zynaddsubfx-3.0.3" -DZYN_BUILD="$ENG" \
-            -DZYN_LIBS="$ZYN_LIBS" -DZYN_DEFS="$(cat zyn-defs.txt)" \
-            -DMINGW_PREFIX=$(cygpath -m /mingw32) > juce-cmake.log 2>&1
-          CMAKE_STATUS=$?
-          tail -n 25 juce-cmake.log
-          if [ $CMAKE_STATUS -ne 0 ]; then echo "CMAKE FAILED"; exit 1; fi
-          ninja -C build-juce -k 0 > juce-build.log 2>&1
-          STATUS=$?
-          echo "================ JUCE ERROR SUMMARY (scroll here) ================"
-          grep -n -E "error:|FAILED:|undefined reference|fatal error|too many sections" juce-build.log | head -40
-          echo "================ LAST 15 LINES ================"
-          tail -n 15 juce-build.log
-          echo "ninja exit code: $STATUS"
-          exit $STATUS
-      - name: Collect files
-        if: always()
-        run: |
-          mkdir -p out
-          PLUGIN=$(find build-juce -type f -name '*.vst3' | head -n 1)
-          echo "chosen plugin: $PLUGIN"
-          if [ -n "$PLUGIN" ]; then
-            cp "$PLUGIN" out/ZYNNM-XT-J6.vst3
-            objdump -p out/ZYNNM-XT-J6.vst3 | grep "DLL Name" | tee out/dlls-needed.txt
-          else
-            echo "no VST3 was produced"
-          fi
-          cp -f engine-cmake.log engine-build.log juce-cmake.log juce-build.log out/ 2>/dev/null || true
+          juce_add_plugin(ZynVst PRODUCT_NAME "ZYNNM XT" COMPANY_NAME "ZYNNM"
+              PLUGIN_MANUFACTURER_CODE Znnm PLUGIN_CODE Zxt6 FORMATS VST3
+              IS_SYNTH TRUE NEEDS_MIDI_INPUT TRUE COPY_PLUGIN_AFTER_BUILD FALSE)
+          juce_generate_juce_header(ZynVst)
+          target_sources(ZynVst PRIVATE Plugin.cpp)
+          target_compile_definitions(ZynVst PUBLIC JUCE_VST3_CAN_REPLACE_VST2=0 JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0
+              JUCE_USE_DIRECTWRITE=0 _WIN32_WINNT=0x0601 WINVER=0x0601)
+          target_link_libraries(ZynVst PRIVATE juce::juce_audio_processors)
+          CM_EOF
+          cd ..
+          git clone --depth 1 --branch 6.0.8 https://github.com/juce-framework/JUCE.git juce-msvc
+          cmake -S plugin -B build-plugin -G "Visual Studio 17 2022" -A Win32 -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+            -DJUCE_DIR="$(pwd -W)/juce-msvc" 2>&1 | tee out/vst-cmake.log
+          cmake --build build-plugin --config Release 2>&1 | tee out/vst-build.log
+          PLUGIN=$(find build-plugin -type f -name '*.vst3' | head -n 1)
+          test -n "$PLUGIN"
+          cp "$PLUGIN" "out/ZYNNM-XT.vst3"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: zynnm-xt-juce-j6
+          name: zynnm-xt-j6-vst3
           path: out/

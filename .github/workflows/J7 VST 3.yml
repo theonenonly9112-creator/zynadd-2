@@ -410,7 +410,7 @@ jobs:
           mkdir -p plugin out
           cd plugin
           cat > Plugin.cpp <<'PL_EOF'
-          // J11 VST3: the standalone screens inside the plugin. Sound engine = ZynEngine.dll.
+          // J12 VST3: the standalone screens inside the plugin. Sound engine = ZynEngine.dll.
           #include <JuceHeader.h>
           #include <map>
           #include <cstring>
@@ -1250,6 +1250,224 @@ jobs:
               juce::Label name[numKnobs], mname[numMenus];
           };
 
+          // Filter editor with the formant graph, for the three engines and the Dynamic Filter effect.
+          class FilterPage : public juce::Component
+          {
+              static constexpr int targets = 14, vowels = 6, forms = 12, numG = 5;
+
+              struct Data
+              {
+                  int cat = 0, g[numG] = { 3, 64, 64, 64, 64 };   // count, centre, range, slowness, clearness
+                  int v[vowels][forms][3];                        // freq, amp, q
+              };
+
+          public:
+              FilterPage (std::unique_ptr<ZynEngine>& e) : engine (e)
+              {
+                  setOpaque (true);
+                  for (auto& d : data)
+                      for (int w = 0; w < vowels; ++w)
+                          for (int f = 0; f < forms; ++f)
+                          {
+                              d.v[w][f][0] = (20 + f * 23 + w * 13) % 128;
+                              d.v[w][f][1] = 127;
+                              d.v[w][f][2] = 64;
+                          }
+                  targetBox.addItemList ({ "ADsynth filter", "SUBsynth filter", "PADsynth filter" }, 1);
+                  for (int s = 1; s <= 11; ++s) targetBox.addItem ("Dynamic filter in FX slot " + juce::String (s), s + 3);
+                  categoryBox.addItemList ({ "Analog", "Formant", "State variable" }, 1);
+                  for (int w = 0; w < vowels; ++w) vowelBox.addItem ("Vowel " + juce::String (w + 1), w + 1);
+                  targetBox.setSelectedId (1, juce::dontSendNotification);
+                  vowelBox.setSelectedId (1, juce::dontSendNotification);
+                  targetBox.onChange = [this] { show(); };
+                  vowelBox.onChange = [this] { show(); };
+                  categoryBox.onChange = [this]
+                  {
+                      d().cat = categoryBox.getSelectedId() - 1;
+                      send ("Pcategory", d().cat);
+                      if (d().cat == 1) sendFormants();   // make the engine match what the graph shows
+                  };
+                  for (auto* c : { &targetBox, &categoryBox, &vowelBox })
+                  {
+                      c->setWantsKeyboardFocus (false);
+                      c->setMouseClickGrabsKeyboardFocus (false);
+                      addAndMakeVisible (c);
+                  }
+                  back.setWantsKeyboardFocus (false);
+                  back.onClick = [this] { setVisible (false); };
+                  addAndMakeVisible (back);
+
+                  static const char* gName[numG] = { "Formants", "Centre", "Range", "Slowness", "Clearness" };
+                  for (int i = 0; i < numG; ++i)
+                  {
+                      setup (gs[i], juce::Slider::LinearHorizontal, i == 0 ? 1 : 0, i == 0 ? 12 : 127);
+                      gs[i].setTextBoxStyle (juce::Slider::TextBoxRight, true, 36, 20);
+                      gs[i].onValueChange = [this, i]
+                      {
+                          d().g[i] = (int) gs[i].getValue();
+                          send (globalLeaf (i), d().g[i]);
+                          show();
+                      };
+                      gl[i].setText (gName[i], juce::dontSendNotification);
+                      addAndMakeVisible (gl[i]);
+                  }
+                  for (int f = 0; f < forms; ++f)
+                      for (int k = 0; k < 3; ++k)
+                      {
+                          auto& s = fs[f][k];
+                          setup (s, juce::Slider::RotaryHorizontalVerticalDrag, 0, 127);
+                          s.setTextBoxStyle (juce::Slider::NoTextBox, true, 0, 0);
+                          s.setPopupDisplayEnabled (true, false, this);
+                          s.onValueChange = [this, f, k]
+                          {
+                              d().v[vowel()][f][k] = (int) fs[f][k].getValue();
+                              send (formantLeaf (vowel(), f, k), d().v[vowel()][f][k]);
+                              repaint();
+                          };
+                      }
+                  show();
+              }
+
+              void choose (int target) { targetBox.setSelectedId (target + 1, juce::dontSendNotification); show(); }
+
+              void load (const std::map<juce::String, int>& saved)
+              {
+                  for (int t = 0; t < targets; ++t)
+                  {
+                      auto& x = data[t];
+                      fetch (saved, root (t) + "Pcategory", x.cat);
+                      for (int i = 0; i < numG; ++i) fetch (saved, root (t) + globalLeaf (i), x.g[i]);
+                      for (int w = 0; w < vowels; ++w)
+                          for (int f = 0; f < forms; ++f)
+                              for (int k = 0; k < 3; ++k) fetch (saved, root (t) + formantLeaf (w, f, k), x.v[w][f][k]);
+                  }
+                  show();
+              }
+
+              void paint (juce::Graphics& g) override
+              {
+                  g.fillAll (juce::Colour (0xff101c48));
+                  const juce::Rectangle<float> box (12.0f, 40.0f, getWidth() - 24.0f, 128.0f);
+                  g.setColour (juce::Colour (0xff070d28));
+                  g.fillRect (box);
+                  g.setFont (11.0f);
+                  for (int hz : { 100, 1000, 10000 })
+                  {
+                      const float x = box.getX() + box.getWidth() * std::log10 (hz / 20.0f) / 3.0f;
+                      g.setColour (juce::Colour (0xff2a3c70));
+                      g.drawVerticalLine ((int) x, box.getY(), box.getBottom());
+                      g.setColour (juce::Colours::grey);
+                      g.drawText (juce::String (hz) + " Hz", (int) x + 3, (int) box.getBottom() - 14, 70, 12, juce::Justification::left);
+                  }
+                  const auto& x = data[target()];
+                  juce::Path curve;
+                  for (int px = 0; px < (int) box.getWidth(); px += 2)
+                  {
+                      const float hz = 20.0f * std::pow (1000.0f, px / box.getWidth());
+                      float sum = 0.0f;
+                      for (int f = 0; f < x.g[0]; ++f)
+                      {
+                          const int* p = x.v[vowel()][f];
+                          const float centre = 10000.0f * std::pow (10.0f, -(1.0f - x.g[1] / 127.0f) * 2.0f);
+                          const float octaves = 0.25f + 10.0f * x.g[2] / 127.0f;
+                          const float f0 = centre / std::sqrt (std::pow (2.0f, octaves)) * std::pow (2.0f, octaves * p[0] / 127.0f);
+                          const float amp = std::pow (0.1f, (1.0f - p[1] / 127.0f) * 4.0f);
+                          const float q = std::pow (25.0f, (p[2] - 32.0f) / 64.0f);
+                          const float off = q * (hz / f0 - f0 / hz);
+                          sum += amp / std::sqrt (1.0f + off * off);
+                      }
+                      const float db = juce::jlimit (-48.0f, 12.0f, 20.0f * std::log10 (sum + 1.0e-6f));
+                      const float y = box.getY() + (12.0f - db) / 60.0f * box.getHeight();
+                      if (px == 0) curve.startNewSubPath (box.getX(), y);
+                      else         curve.lineTo (box.getX() + px, y);
+                  }
+                  g.setColour (juce::Colour (x.cat == 1 ? 0xff1fd18a : 0xff55608a));
+                  g.strokePath (curve, juce::PathStrokeType (2.0f));
+                  g.setColour (juce::Colours::white);
+                  g.drawText (x.cat == 1 ? "FORMANT CURVE (approximate)" : "Choose Formant to use this curve",
+                              (int) box.getX() + 6, (int) box.getY() + 2, 300, 14, juce::Justification::left);
+                  g.setFont (13.0f);
+                  static const char* row[3] = { "Freq", "Level", "Sharp" };
+                  for (int k = 0; k < 3; ++k) g.drawText (row[k], 8, 228 + k * 50, 50, 46, juce::Justification::left);
+              }
+
+              void resized() override
+              {
+                  back.setBounds (12, 8, 130, 26);
+                  targetBox.setBounds (156, 8, 260, 26);
+                  categoryBox.setBounds (430, 8, 160, 26);
+                  vowelBox.setBounds (604, 8, 140, 26);
+                  for (int i = 0; i < numG; ++i)
+                  {
+                      gl[i].setBounds (8 + i * 194, 172, 190, 18);
+                      gs[i].setBounds (8 + i * 194, 190, 190, 24);
+                  }
+                  for (int f = 0; f < forms; ++f)
+                      for (int k = 0; k < 3; ++k) fs[f][k].setBounds (64 + f * 75, 228 + k * 50, 48, 46);
+              }
+
+          private:
+              static juce::String root (int t)
+              {
+                  if (t == 0) return "/part0/kit0/adpars/GlobalPar/GlobalFilter/";
+                  if (t == 1) return "/part0/kit0/subpars/GlobalFilter/";
+                  if (t == 2) return "/part0/kit0/padpars/GlobalFilter/";
+                  const int s = t - 3;
+                  return (s < 3 ? "/part0/partefx" + juce::String (s) : "/insefx" + juce::String (s - 3)) + "/filterpars/";
+              }
+              static juce::String globalLeaf (int i)
+              {
+                  static const char* n[numG] = { "Pnumformants", "Pcenterfreq", "Poctavesfreq", "Pformantslowness", "Pvowelclearness" };
+                  return n[i];
+              }
+              static juce::String formantLeaf (int w, int f, int k)
+              {
+                  return "Pvowels" + juce::String (w) + "/Pformants" + juce::String (f) + "/" + (k == 0 ? "freq" : k == 1 ? "amp" : "q");
+              }
+              int target() const { return juce::jmax (0, targetBox.getSelectedId() - 1); }
+              int vowel() const  { return juce::jmax (0, vowelBox.getSelectedId() - 1); }
+              Data& d()          { return data[target()]; }
+
+              void send (const juce::String& leaf, int value)
+              {
+                  if (engine) engine->setParam ((root (target()) + leaf).toRawUTF8(), value);
+              }
+              void sendFormants()
+              {
+                  for (int i = 0; i < numG; ++i) send (globalLeaf (i), d().g[i]);
+                  for (int w = 0; w < vowels; ++w)
+                      for (int f = 0; f < forms; ++f)
+                          for (int k = 0; k < 3; ++k) send (formantLeaf (w, f, k), d().v[w][f][k]);
+              }
+              void setup (juce::Slider& s, juce::Slider::SliderStyle style, int lo, int hi)
+              {
+                  s.setSliderStyle (style);
+                  s.setRange (lo, hi, 1.0);
+                  s.setWantsKeyboardFocus (false);
+                  s.setMouseClickGrabsKeyboardFocus (false);
+                  addAndMakeVisible (s);
+              }
+              void show()
+              {
+                  categoryBox.setSelectedId (d().cat + 1, juce::dontSendNotification);
+                  for (int i = 0; i < numG; ++i) gs[i].setValue (d().g[i], juce::dontSendNotification);
+                  for (int f = 0; f < forms; ++f)
+                      for (int k = 0; k < 3; ++k)
+                      {
+                          fs[f][k].setValue (d().v[vowel()][f][k], juce::dontSendNotification);
+                          fs[f][k].setVisible (f < d().g[0]);
+                      }
+                  repaint();
+              }
+
+              std::unique_ptr<ZynEngine>& engine;
+              Data data[targets];
+              juce::TextButton back { "< BACK TO RACK" };
+              juce::ComboBox targetBox, categoryBox, vowelBox;
+              juce::Slider gs[numG], fs[forms][3];
+              juce::Label gl[numG];
+          };
+
           // The effects rack: slots 1-3 are the instrument effects, 4-11 are insertion
           // effects pointed at Part 1. The sound runs through them in that order.
           class FxPage : public juce::Component
@@ -1311,11 +1529,21 @@ jobs:
                       addChildComponent (name[k]);
                   }
                   for (int s = 0; s < slots; ++s) { type[s] = 0; preset[s] = 0; defaults (s); }
+                  filterButton.setWantsKeyboardFocus (false);
+                  filterButton.onClick = [this]
+                  {
+                      if (type[cur] == 8) filterPage.choose (cur + 3);   // start on this slot's dynamic filter
+                      filterPage.setVisible (true);
+                      filterPage.toFront (false);
+                  };
+                  addAndMakeVisible (filterButton);
+                  addChildComponent (filterPage);
                   show();
               }
 
               void load (const std::map<juce::String, int>& saved)
               {
+                  filterPage.load (saved);
                   for (int s = 0; s < slots; ++s)
                   {
                       type[s] = 0; preset[s] = 0;
@@ -1340,6 +1568,8 @@ jobs:
                   for (int s = 0; s < slots; ++s) slotButton[s].setBounds (8 + s * 88, 8, 84, 42);
                   typeBox.setBounds (12, 62, 180, 24);
                   presetBox.setBounds (206, 62, 180, 24);
+                  filterButton.setBounds (838, 62, 130, 24);
+                  filterPage.setBounds (getLocalBounds());
                   for (int k = 0; k < maxPar; ++k)
                   {
                       const int x = 12 + (k % 8) * 116, y = 104 + (k / 8) * 130;
@@ -1389,7 +1619,7 @@ jobs:
               {
                   const int t = type[s];
                   for (int p = 0; p < 64; ++p) val[s][p] = 64;
-                  if (t == 7) { val[s][0] = 50; val[s][10] = val[s][15] = val[s][20] = 0; return; }
+                  if (t == 7) { val[s][0] = 64; val[s][10] = val[s][15] = val[s][20] = 0; return; }
                   const auto rows = presetsOf (t);
                   if (rows.isEmpty()) return;
                   const auto v = juce::StringArray::fromTokens (rows[juce::jlimit (0, rows.size() - 1, preset[s])], ",", "");
@@ -1439,6 +1669,8 @@ jobs:
 
               std::unique_ptr<ZynEngine>& engine;
               int cur = 0, type[slots] = {}, preset[slots] = {}, val[slots][64] = {}, index[maxPar] = {};
+              juce::TextButton filterButton { "FILTER >" };
+              FilterPage filterPage { engine };
               juce::TextButton slotButton[slots];
               juce::ComboBox typeBox, presetBox;
               juce::Slider knob[maxPar];
@@ -1551,7 +1783,7 @@ jobs:
                   status.setColour (juce::Label::textColourId, juce::Colour (0xff1fd18a));
                   setSize (980, 580);
 
-                  status.setText ("ZYNNM XT J11", juce::dontSendNotification);
+                  status.setText ("ZYNNM XT J12", juce::dontSendNotification);
                   setSize (980, 580);
               }
 
@@ -1698,7 +1930,7 @@ jobs:
                   set     = reinterpret_cast<decltype (set)>     (dll->getFunction ("zyn_set"));
                   midi    = reinterpret_cast<decltype (midi)>    (dll->getFunction ("zyn_midi"));
                   ok = logInit && create && destroy && render && set && midi;
-                  if (ok) logInit (juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("zynnm-j11-log.txt").getFullPathName().toRawUTF8());
+                  if (ok) logInit (juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("zynnm-j12-log.txt").getFullPathName().toRawUTF8());
               }
           };
 
@@ -1901,5 +2133,5 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: zynnm-xt-j11-vst3
+          name: zynnm-xt-j12-vst3
           path: out/

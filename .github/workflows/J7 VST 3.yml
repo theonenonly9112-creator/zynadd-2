@@ -250,9 +250,10 @@ jobs:
                           std::lock_guard<std::mutex> lock (impl->queueLock);
                           changes.swap (impl->queue);
                       }
-                      for (int pass = 0; pass < 2; ++pass)   // rebuild requests go after all settings
+                      for (int pass = 0; pass < 4; ++pass)   // order: effect type, settings, effect knobs, rebuilds
                       for (const auto& c : changes)
-                          if ((c.first.find ("/prepare") != std::string::npos) != (pass == 1)) continue;
+                          if (pass != (c.first.find ("/prepare") != std::string::npos ? 3 : c.first.find ("/parameter") != std::string::npos ? 2
+                                       : c.first.find ("/efftype") != std::string::npos ? 0 : 1)) continue;
                           else if (c.first.find ("Ppadenabled") != std::string::npos && c.second) { padMade = true; impl->middleware->transmitMsg (c.first.c_str(), "T"); }
                           else if (! padMade && c.first.find ("/padpars/") != std::string::npos) continue;   // PADsynth not created yet
                           else
@@ -409,7 +410,7 @@ jobs:
           mkdir -p plugin out
           cd plugin
           cat > Plugin.cpp <<'PL_EOF'
-          // J10 VST3: the standalone screens inside the plugin. Sound engine = ZynEngine.dll.
+          // J11 VST3: the standalone screens inside the plugin. Sound engine = ZynEngine.dll.
           #include <JuceHeader.h>
           #include <map>
           #include <cstring>
@@ -1249,6 +1250,201 @@ jobs:
               juce::Label name[numKnobs], mname[numMenus];
           };
 
+          // The effects rack: slots 1-3 are the instrument effects, 4-11 are insertion
+          // effects pointed at Part 1. The sound runs through them in that order.
+          class FxPage : public juce::Component
+          {
+              static constexpr int slots = 11, maxPar = 15, forget = -100000;
+
+          public:
+              FxPage (std::unique_ptr<ZynEngine>& e) : engine (e)
+              {
+                  setOpaque (true);
+                  typeBox.addItemList ({ "None", "Reverb", "Echo", "Chorus", "Phaser", "Alienwah", "Distortion", "EQ", "Dynamic filter" }, 1);
+                  for (int s = 0; s < slots; ++s)
+                  {
+                      slotButton[s].setWantsKeyboardFocus (false);
+                      slotButton[s].setMouseClickGrabsKeyboardFocus (false);
+                      slotButton[s].onClick = [this, s] { cur = s; show(); };
+                      addAndMakeVisible (slotButton[s]);
+                  }
+                  for (auto* c : { &typeBox, &presetBox })
+                  {
+                      c->setWantsKeyboardFocus (false);
+                      c->setMouseClickGrabsKeyboardFocus (false);
+                      addAndMakeVisible (c);
+                  }
+                  typeBox.onChange = [this]
+                  {
+                      type[cur] = typeBox.getSelectedId() - 1;
+                      preset[cur] = 0;
+                      forgetStored (true);
+                      defaults (cur);
+                      send ("efftype", type[cur]);
+                      if (cur >= 3 && engine)   // connect the insertion slot to Part 1, or disconnect it
+                          engine->setParam (("/Pinsparts" + juce::String (cur - 3)).toRawUTF8(), type[cur] != 0 ? 0 : -1);
+                      show();
+                  };
+                  presetBox.onChange = [this]
+                  {
+                      preset[cur] = presetBox.getSelectedId() - 1;
+                      forgetStored (false);
+                      defaults (cur);
+                      send ("preset", preset[cur]);
+                      show();
+                  };
+                  for (int k = 0; k < maxPar; ++k)
+                  {
+                      auto& s = knob[k];
+                      s.setSliderStyle (juce::Slider::RotaryHorizontalVerticalDrag);
+                      s.setTextBoxStyle (juce::Slider::TextBoxBelow, true, 50, 16);
+                      s.setWantsKeyboardFocus (false);
+                      s.setMouseClickGrabsKeyboardFocus (false);
+                      s.onValueChange = [this, k]
+                      {
+                          const int p = index[k];
+                          val[cur][p] = (int) knob[k].getValue();
+                          send (("parameter" + juce::String (p)).toRawUTF8(), val[cur][p]);
+                      };
+                      name[k].setJustificationType (juce::Justification::centred);
+                      addChildComponent (s);
+                      addChildComponent (name[k]);
+                  }
+                  for (int s = 0; s < slots; ++s) { type[s] = 0; preset[s] = 0; defaults (s); }
+                  show();
+              }
+
+              void load (const std::map<juce::String, int>& saved)
+              {
+                  for (int s = 0; s < slots; ++s)
+                  {
+                      type[s] = 0; preset[s] = 0;
+                      fetch (saved, root (s) + "efftype", type[s]);
+                      fetch (saved, root (s) + "preset", preset[s]);
+                      defaults (s);
+                      for (int p = 0; p < 64; ++p) fetch (saved, root (s) + "parameter" + juce::String (p), val[s][p]);
+                  }
+                  show();
+              }
+
+              void paint (juce::Graphics& g) override
+              {
+                  g.fillAll (juce::Colour (0xff101c48));
+                  g.setColour (juce::Colours::white);
+                  g.setFont (13.0f);
+                  g.drawText ("The sound goes through slot 1 to slot 11, left to right.", 420, 62, 500, 24, juce::Justification::left);
+              }
+
+              void resized() override
+              {
+                  for (int s = 0; s < slots; ++s) slotButton[s].setBounds (8 + s * 88, 8, 84, 42);
+                  typeBox.setBounds (12, 62, 180, 24);
+                  presetBox.setBounds (206, 62, 180, 24);
+                  for (int k = 0; k < maxPar; ++k)
+                  {
+                      const int x = 12 + (k % 8) * 116, y = 104 + (k / 8) * 130;
+                      name[k].setBounds (x, y, 100, 16);
+                      knob[k].setBounds (x, y + 18, 100, 92);
+                  }
+              }
+
+          private:
+              static juce::String root (int s)
+              {
+                  return s < 3 ? "/part0/partefx" + juce::String (s) + "/" : "/insefx" + juce::String (s - 3) + "/";
+              }
+
+              static juce::StringArray presetsOf (int t)
+              {
+                  static const char* table[9] = {
+          "",
+                      "80,64,63,24,0,0,0,85,5,83,1,64,20|80,64,69,35,0,0,0,127,0,71,0,64,20|80,64,69,24,0,0,0,127,75,78,1,85,20|90,64,51,10,0,0,0,127,21,78,1,64,20|90,64,53,20,0,0,0,127,75,71,1,64,20|100,64,33,0,0,0,0,127,0,106,0,30,20|100,64,21,26,0,0,0,62,0,77,1,45,20|110,64,14,0,0,0,0,127,5,71,0,25,20|85,80,84,20,42,0,0,51,0,78,1,105,20|95,64,26,60,71,0,0,114,0,64,1,64,20|90,64,40,88,71,0,0,114,0,88,1,64,20|90,64,93,15,0,0,0,114,0,77,0,95,20|90,64,111,30,0,0,0,114,90,74,1,80,20",
+                      "67,64,35,64,30,59,0|67,64,21,64,30,59,0|67,75,60,64,30,59,10|67,60,44,64,30,0,0|67,60,102,50,30,82,48|67,64,44,17,0,82,24|81,60,46,118,100,68,18|81,60,26,100,127,67,36|62,64,28,64,100,90,55",
+                      "64,64,50,0,0,90,40,85,64,119,0,0|64,64,45,0,0,98,56,90,64,19,0,0|64,64,29,0,1,42,97,95,90,127,0,0|64,64,26,0,0,42,115,18,90,127,0,0|64,64,29,117,0,50,115,9,31,127,0,1|64,64,57,0,0,60,23,3,62,0,0,0|64,64,33,34,1,40,35,3,109,0,0,0|64,64,53,34,1,94,35,3,54,0,0,1|64,64,40,0,1,62,12,19,97,0,0,0|64,64,55,105,0,24,39,19,17,0,0,1",
+                      "64,64,36,0,0,64,110,64,1,0,0,20,0,0,0|64,64,35,0,0,88,40,64,3,0,0,20,0,0,0|64,64,31,0,0,66,68,107,2,0,0,20,0,0,0|39,64,22,0,0,66,67,10,5,0,1,20,0,0,0|64,64,20,0,1,110,67,78,10,0,0,20,0,0,0|64,64,53,100,0,58,37,78,3,0,0,20,0,0,0|64,64,14,0,1,64,64,40,4,10,0,110,1,20,1|64,64,14,5,1,64,70,40,6,10,0,110,1,20,1|64,64,9,0,0,64,60,40,8,10,0,40,0,20,1|64,64,14,10,0,64,45,80,7,10,1,110,1,20,1|25,64,127,10,0,64,25,16,8,100,0,25,0,20,1|64,64,1,10,1,64,70,40,12,10,0,110,1,20,1",
+                      "127,64,70,0,0,62,60,105,25,0,64|127,64,73,106,0,101,60,105,17,0,64|127,64,63,0,1,100,112,105,31,0,42|93,64,25,0,1,66,101,11,47,0,86",
+                      "127,64,35,56,70,0,0,96,0,0,0|127,64,35,29,75,1,0,127,0,0,0|64,64,35,75,80,5,0,127,105,1,0|64,64,35,85,62,1,0,127,118,1,0|127,64,35,63,75,2,0,55,0,0,0|127,64,35,88,75,4,0,127,0,1,0",
+                      "",
+                      "110,64,80,0,0,64,0,90,0,60|110,64,70,0,0,80,70,0,0,60|100,64,30,0,0,50,80,0,0,60|110,64,80,0,0,64,0,64,0,60|127,64,50,0,0,96,64,0,0,60" };
+                  return juce::StringArray::fromTokens (table[juce::jlimit (0, 8, t)], "|", "");
+              }
+
+              // Knob list of each effect as index:name:maximum
+              static juce::StringArray knobsOf (int t)
+              {
+                  static const char* list[9] = {
+                      "",
+                      "0:Volume,1:Pan,2:Time,3:Init.delay,4:Init.fb,7:Low-pass,8:High-pass,9:Damp,10:Type:2,11:Room size,12:Bandwidth",
+                      "0:Volume,1:Pan,2:Delay,3:L/R delay,4:L/R cross,5:Feedback,6:Damp",
+                      "0:Volume,1:Pan,2:Speed,3:Randomness,4:LFO type:1,5:Stereo,6:Depth,7:Delay,8:Feedback,9:L/R cross,11:Subtract:1",
+                      "0:Volume,1:Pan,2:Speed,3:Randomness,4:LFO type:1,5:Stereo,6:Depth,7:Feedback,8:Stages:12,9:L/R cross,10:Subtract:1,11:Phase,12:Hyper:1,13:Distortion,14:Analog:1",
+                      "0:Volume,1:Pan,2:Speed,3:Randomness,4:LFO type:1,5:Stereo,6:Depth,7:Feedback,8:Delay:100,9:L/R cross,10:Phase",
+                      "0:Volume,1:Pan,2:L/R cross,3:Drive,4:Level,5:Type:13,6:Negate:1,7:Low-pass,8:High-pass,9:Stereo:1,10:Pre-filter:1",
+                      "0:Gain,10:Band1 type:9,11:Band1 freq,12:Band1 gain,13:Band1 Q,15:Band2 type:9,16:Band2 freq,17:Band2 gain,18:Band2 Q,20:Band3 type:9,21:Band3 freq,22:Band3 gain,23:Band3 Q",
+                      "0:Volume,1:Pan,2:Speed,3:Randomness,4:LFO type:1,5:Stereo,6:Depth,7:Amp sense,8:Sense inv.:1,9:Smooth" };
+                  return juce::StringArray::fromTokens (list[juce::jlimit (0, 8, t)], ",", "");
+              }
+
+              void defaults (int s)   // the values the engine has right after choosing a type or preset
+              {
+                  const int t = type[s];
+                  for (int p = 0; p < 64; ++p) val[s][p] = 64;
+                  if (t == 7) { val[s][0] = 50; val[s][10] = val[s][15] = val[s][20] = 0; return; }
+                  const auto rows = presetsOf (t);
+                  if (rows.isEmpty()) return;
+                  const auto v = juce::StringArray::fromTokens (rows[juce::jlimit (0, rows.size() - 1, preset[s])], ",", "");
+                  for (int p = 0; p < v.size(); ++p) val[s][p] = v[p].getIntValue();
+                  if (t == 1 || t == 2 || t == 5) val[s][0] /= 2;   // the engine halves these here
+              }
+
+              void send (const char* leaf, int value)
+              {
+                  if (engine) engine->setParam ((root (cur) + leaf).toRawUTF8(), value);
+              }
+
+              void forgetStored (bool presetToo)
+              {
+                  if (presetToo) send ("preset", forget);
+                  for (int p = 0; p < 64; ++p) send (("parameter" + juce::String (p)).toRawUTF8(), forget);
+              }
+
+              void show()
+              {
+                  static const char* shortName[9] = { "-", "Reverb", "Echo", "Chorus", "Phaser", "Alienwah", "Distort", "EQ", "DynFilter" };
+                  for (int s = 0; s < slots; ++s)
+                  {
+                      slotButton[s].setButtonText (juce::String (s + 1) + "  " + shortName[juce::jlimit (0, 8, type[s])]);
+                      slotButton[s].setColour (juce::TextButton::buttonColourId, juce::Colour (s == cur ? 0xff1fa86f : 0xff1c3a70));
+                  }
+                  typeBox.setSelectedId (type[cur] + 1, juce::dontSendNotification);
+                  presetBox.clear (juce::dontSendNotification);
+                  const auto rows = presetsOf (type[cur]);
+                  for (int i = 0; i < rows.size(); ++i) presetBox.addItem ("Preset " + juce::String (i + 1), i + 1);
+                  presetBox.setSelectedId (preset[cur] + 1, juce::dontSendNotification);
+                  presetBox.setVisible (! rows.isEmpty());
+                  const auto list = knobsOf (type[cur]);
+                  for (int k = 0; k < maxPar; ++k)
+                  {
+                      const bool used = k < list.size();
+                      knob[k].setVisible (used);
+                      name[k].setVisible (used);
+                      if (! used) continue;
+                      const auto f = juce::StringArray::fromTokens (list[k], ":", "");
+                      index[k] = f[0].getIntValue();
+                      name[k].setText (f[1], juce::dontSendNotification);
+                      knob[k].setRange (0.0, f.size() > 2 ? f[2].getIntValue() : 127, 1.0);
+                      knob[k].setValue (val[cur][index[k]], juce::dontSendNotification);
+                  }
+              }
+
+              std::unique_ptr<ZynEngine>& engine;
+              int cur = 0, type[slots] = {}, preset[slots] = {}, val[slots][64] = {}, index[maxPar] = {};
+              juce::TextButton slotButton[slots];
+              juce::ComboBox typeBox, presetBox;
+              juce::Slider knob[maxPar];
+              juce::Label name[maxPar];
+          };
+
           class ZynScreen : public juce::Component
           {
           public:
@@ -1325,20 +1521,25 @@ jobs:
                   addChildComponent (oscil);
                   addChildComponent (subPage);
                   addChildComponent (padPage);
+                  addChildComponent (fxPage);
+                  fxTab.setWantsKeyboardFocus (false);
+                  fxTab.setMouseClickGrabsKeyboardFocus (false);
+                  addAndMakeVisible (fxTab);
+                  fxTab.onClick = [this] { voices.setVisible (false); oscil.setVisible (false); subPage.setVisible (false); padPage.setVisible (false); fxPage.setVisible (true); fxPage.toFront (false); };
                   padTab.setWantsKeyboardFocus (false);
                   padTab.setMouseClickGrabsKeyboardFocus (false);
                   addAndMakeVisible (padTab);
-                  padTab.onClick = [this] { voices.setVisible (false); oscil.setVisible (false); subPage.setVisible (false); padPage.setVisible (true); padPage.toFront (false); };
+                  padTab.onClick = [this] { fxPage.setVisible (false); voices.setVisible (false); oscil.setVisible (false); subPage.setVisible (false); padPage.setVisible (true); padPage.toFront (false); };
                   subTab.setWantsKeyboardFocus (false);
                   subTab.setMouseClickGrabsKeyboardFocus (false);
                   addAndMakeVisible (subTab);
-                  subTab.onClick = [this] { padPage.setVisible (false); voices.setVisible (false); oscil.setVisible (false); subPage.setVisible (true); subPage.toFront (false); };
+                  subTab.onClick = [this] { fxPage.setVisible (false); padPage.setVisible (false); voices.setVisible (false); oscil.setVisible (false); subPage.setVisible (true); subPage.toFront (false); };
                   oscilTab.setWantsKeyboardFocus (false);
                   oscilTab.setMouseClickGrabsKeyboardFocus (false);
                   addAndMakeVisible (oscilTab);
-                  globalTab.onClick = [this] { padPage.setVisible (false); subPage.setVisible (false); voices.setVisible (false); oscil.setVisible (false); };
-                  voiceTab.onClick  = [this] { padPage.setVisible (false); subPage.setVisible (false); oscil.setVisible (false); voices.setVisible (true); voices.toFront (false); };
-                  oscilTab.onClick  = [this] { padPage.setVisible (false); subPage.setVisible (false); voices.setVisible (false); oscil.setVisible (true); oscil.toFront (false); };
+                  globalTab.onClick = [this] { fxPage.setVisible (false); padPage.setVisible (false); subPage.setVisible (false); voices.setVisible (false); oscil.setVisible (false); };
+                  voiceTab.onClick  = [this] { fxPage.setVisible (false); padPage.setVisible (false); subPage.setVisible (false); oscil.setVisible (false); voices.setVisible (true); voices.toFront (false); };
+                  oscilTab.onClick  = [this] { fxPage.setVisible (false); padPage.setVisible (false); subPage.setVisible (false); voices.setVisible (false); oscil.setVisible (true); oscil.toFront (false); };
                   const char* titles[] = { "AMPLITUDE", "FREQUENCY  (and Part)", "FILTER" };
                   for (int i = 0; i < 3; ++i)
                   {
@@ -1350,7 +1551,7 @@ jobs:
                   status.setColour (juce::Label::textColourId, juce::Colour (0xff1fd18a));
                   setSize (980, 580);
 
-                  status.setText ("ZYNNM XT J10", juce::dontSendNotification);
+                  status.setText ("ZYNNM XT J11", juce::dontSendNotification);
                   setSize (980, 580);
               }
 
@@ -1362,6 +1563,7 @@ jobs:
                   oscil.load (saved);
                   subPage.load (saved);
                   padPage.load (saved);
+                  fxPage.load (saved);
                   int v = filterType.getSelectedId() - 1;
                   fetch (saved, ADG "GlobalFilter/Ptype", v);
                   filterType.setSelectedId (v + 1, juce::dontSendNotification);
@@ -1417,9 +1619,11 @@ jobs:
                   oscil.setBounds (voices.getBounds());
                   subPage.setBounds (voices.getBounds());
                   padPage.setBounds (voices.getBounds());
+                  fxPage.setBounds (voices.getBounds());
+                  fxTab.setBounds (428, 8, 80, 24);
                   padTab.setBounds (344, 8, 80, 24);
                   subTab.setBounds (260, 8, 80, 24);
-                  status.setBounds (432, 0, getWidth() - 440, status.getBottom());
+                  status.setBounds (516, 0, getWidth() - 524, status.getBottom());
               }
 
               void paint (juce::Graphics& g) override { g.fillAll (juce::Colour (0xff0b1020)); }
@@ -1439,6 +1643,8 @@ jobs:
               OscilPage oscil { engine };
               SubPage subPage { engine };
               PadPage padPage { engine };
+              FxPage fxPage { engine };
+              juce::TextButton fxTab { "FX" };
               juce::TextButton padTab { "PAD" };
               juce::TextButton subTab { "SUB" };
               juce::TextButton oscilTab { "OSCIL" };
@@ -1492,7 +1698,7 @@ jobs:
                   set     = reinterpret_cast<decltype (set)>     (dll->getFunction ("zyn_set"));
                   midi    = reinterpret_cast<decltype (midi)>    (dll->getFunction ("zyn_midi"));
                   ok = logInit && create && destroy && render && set && midi;
-                  if (ok) logInit (juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("zynnm-j10-log.txt").getFullPathName().toRawUTF8());
+                  if (ok) logInit (juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("zynnm-j11-log.txt").getFullPathName().toRawUTF8());
               }
           };
 
@@ -1600,6 +1806,12 @@ jobs:
 
               void fromScreen (const char* path, int value)
               {
+                  if (value == -100000)   // the screen asks us to forget an old saved setting
+                  {
+                      const juce::ScopedLock sl (lock);
+                      extra.erase (path);
+                      return;
+                  }
                   for (size_t i = 0; i < params.size(); ++i)
                       if (std::strcmp (specs[i].path, path) == 0) { *params[i] = value; return; }   // automatable
                   const juce::ScopedLock sl (lock);
@@ -1689,5 +1901,5 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: zynnm-xt-j10-vst3
+          name: zynnm-xt-j11-vst3
           path: out/

@@ -402,7 +402,7 @@ jobs:
           mkdir -p plugin out
           cd plugin
           cat > Plugin.cpp <<'PL_EOF'
-          // J7 VST3: the standalone screens inside the plugin. Sound engine = ZynEngine.dll.
+          // J8 VST3: the standalone screens inside the plugin. Sound engine = ZynEngine.dll.
           #include <JuceHeader.h>
           #include <map>
           #include <cstring>
@@ -414,6 +414,14 @@ jobs:
               void setParam (const char* path, int value) { send (path, value); }
           };
           static inline void zynLog (const char*) {}
+
+          // Read one saved setting; leaves the value alone if it was never saved.
+          template <typename T>
+          static void fetch (const std::map<juce::String, int>& saved, const juce::String& path, T& value)
+          {
+              const auto it = saved.find (path);
+              if (it != saved.end()) value = static_cast<T> (it->second);
+          }
 
           class MiniKeyboard : public juce::Component
           {
@@ -660,6 +668,8 @@ jobs:
                       {"Sustain","AmpEnvelope/PS_val",127,0,127}, {"Release","AmpEnvelope/PR_dt",100,0,127} };
                   static const char* swName[numSwitches] = { "Voice on", "Own amp envelope", "Resonance" };
                   static const char* swPath[numSwitches] = { "Enabled", "PAmpEnvelopeEnabled", "Presonance" };
+                  for (int i = 0; i < numKnobs; ++i)    knobLeaf[i] = k[i].path;
+                  for (int i = 0; i < numSwitches; ++i) switchLeaf[i] = swPath[i];
 
                   for (int v = 0; v < 8; ++v)
                   {
@@ -710,6 +720,18 @@ jobs:
                   show();
               }
 
+              void load (const std::map<juce::String, int>& saved)
+              {
+                  for (int v = 0; v < 8; ++v)
+                  {
+                      const auto root = "/part0/kit0/adpars/VoicePar" + juce::String (v) + "/";
+                      for (int i = 0; i < numKnobs; ++i)    fetch (saved, root + knobLeaf[i], val[v][i]);
+                      for (int i = 0; i < numSwitches; ++i) fetch (saved, root + switchLeaf[i], on[v][i]);
+                      fetch (saved, root + "Type", type[v]);
+                  }
+                  show();
+              }
+
               void paint (juce::Graphics& g) override { g.fillAll (juce::Colour (0xff101c48)); }
 
               void resized() override
@@ -746,6 +768,8 @@ jobs:
 
               std::unique_ptr<ZynEngine>& engine;
               int val[8][numKnobs] = {}, type[8] = {};
+              const char* knobLeaf[numKnobs] = {};
+              const char* switchLeaf[numSwitches] = {};
               bool on[8][numSwitches] = {};
               juce::ComboBox voice, wave;
               juce::ToggleButton sw[numSwitches];
@@ -800,6 +824,22 @@ jobs:
                       c->setWantsKeyboardFocus (false);
                       c->setMouseClickGrabsKeyboardFocus (false);
                       addAndMakeVisible (c);
+                  }
+                  show();
+              }
+
+              void load (const std::map<juce::String, int>& saved)
+              {
+                  for (int v = 0; v < 8; ++v)
+                  {
+                      const auto root = "/part0/kit0/adpars/VoicePar" + juce::String (v) + "/OscilSmp/";
+                      fetch (saved, root + "Pcurrentbasefunc", base[v]);
+                      fetch (saved, root + "Pbasefuncpar", par[v]);
+                      for (int h = 0; h < num; ++h)
+                      {
+                          fetch (saved, root + "magnitude" + juce::String (h), mag[v][h]);
+                          fetch (saved, root + "phase" + juce::String (h), phase[v][h]);
+                      }
                   }
                   show();
               }
@@ -960,11 +1000,36 @@ jobs:
                   status.setColour (juce::Label::textColourId, juce::Colour (0xff1fd18a));
                   setSize (980, 580);
 
-                  status.setText ("ZYNNM XT J7", juce::dontSendNotification);
+                  status.setText ("ZYNNM XT J8", juce::dontSendNotification);
                   setSize (980, 580);
               }
 
               ~ZynScreen() override { setLookAndFeel (nullptr); }
+
+              void restore (const std::map<juce::String, int>& saved)
+              {
+                  voices.load (saved);
+                  oscil.load (saved);
+                  int v = filterType.getSelectedId() - 1;
+                  fetch (saved, ADG "GlobalFilter/Ptype", v);
+                  filterType.setSelectedId (v + 1, juce::dontSendNotification);
+                  for (int i = 0; i < 6; ++i)
+                  {
+                      int m = menu[i].getSelectedId() - 1 + menuBase[i];
+                      fetch (saved, menuPath[i], m);
+                      menu[i].setSelectedId (m - menuBase[i] + 1, juce::dontSendNotification);
+                  }
+                  int c = (int) coarse.getValue();
+                  fetch (saved, ADG "coarsedetune", c);
+                  coarse.setValue (c, juce::dontSendNotification);
+                  const char* switches[] = { ADG "PStereo", ADG "Hrandgrouping" };
+                  for (int i = 0; i < 2; ++i)
+                  {
+                      bool b = toggle[i].getToggleState();
+                      fetch (saved, switches[i], b);
+                      toggle[i].setToggleState (b, juce::dontSendNotification);
+                  }
+              }
 
               void showKnob (size_t i, int v) { knobs[i]->show (v); }   // follow FL automation
 
@@ -1023,10 +1088,12 @@ jobs:
               juce::Slider coarse;
               juce::ToggleButton toggle[2];
               int menuBase[6] = {};
+              const char* menuPath[6] = {};
 
               void addMenu (int i, const char* text, const char* path, const juce::StringArray& items, int base, int start)
               {
                   menuBase[i] = base;
+                  menuPath[i] = path;
                   menuName[i].setText (text, juce::dontSendNotification);
                   addAndMakeVisible (menuName[i]);
                   menu[i].addItemList (items, 1);
@@ -1065,7 +1132,7 @@ jobs:
                   set     = reinterpret_cast<decltype (set)>     (dll->getFunction ("zyn_set"));
                   midi    = reinterpret_cast<decltype (midi)>    (dll->getFunction ("zyn_midi"));
                   ok = logInit && create && destroy && render && set && midi;
-                  if (ok) logInit (juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("zynnm-j7-log.txt").getFullPathName().toRawUTF8());
+                  if (ok) logInit (juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("zynnm-j8-log.txt").getFullPathName().toRawUTF8());
               }
           };
 
@@ -1144,6 +1211,7 @@ jobs:
                   if (auto xml = getXmlFromBinary (data, size))
                   {
                       for (auto* p : params) *p = xml->getIntAttribute (p->paramID, p->get());
+                      reload = true;
                       const juce::ScopedLock sl (lock);
                       for (auto* e : xml->getChildIterator())
                       {
@@ -1182,6 +1250,7 @@ jobs:
 
               friend class ZynEditor;
               juce::CriticalSection lock;
+              std::atomic<bool> reload { false };
               std::map<juce::String, int> extra;
               juce::MidiKeyboardState keyState;
               std::unique_ptr<ZynScreen> screen;   // kept while the window is closed
@@ -1204,14 +1273,26 @@ jobs:
                           [&p] (const char* path, int v) { p.fromScreen (path, v); });
                   addAndMakeVisible (*plugin.screen);
                   setSize (980, 580);
+                  restoreScreen();
                   timerCallback();
                   startTimerHz (10);
               }
               ~ZynEditor() override { removeChildComponent (plugin.screen.get()); }
 
           private:
+              void restoreScreen()
+              {
+                  std::map<juce::String, int> copy;
+                  {
+                      const juce::ScopedLock sl (plugin.lock);
+                      copy = plugin.extra;
+                  }
+                  plugin.screen->restore (copy);
+              }
+
               void timerCallback() override
               {
+                  if (plugin.reload.exchange (false)) restoreScreen();
                   for (size_t i = 0; i < plugin.params.size(); ++i)
                       plugin.screen->showKnob (i, plugin.params[i]->get());
               }
@@ -1248,5 +1329,5 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: zynnm-xt-j7-vst3
+          name: zynnm-xt-j8-vst3
           path: out/

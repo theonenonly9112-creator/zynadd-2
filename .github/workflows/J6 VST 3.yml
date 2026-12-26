@@ -346,10 +346,17 @@ jobs:
               std::signal (SIGABRT, onAbort);
               std::set_terminate (onTerminate);
           }
-          extern "C" BOOL WINAPI DllMain (HINSTANCE, DWORD why, LPVOID atExit)
+          // The DLL's own entry point. When the whole program is exiting we skip the
+          // C++ end-of-program cleanup (it called abort); Windows frees the memory anyway.
+          extern "C" BOOL WINAPI DllMainCRTStartup (HINSTANCE, DWORD, LPVOID);
+          extern "C" BOOL WINAPI ZynEntry (HINSTANCE module, DWORD why, LPVOID atExit)
           {
-              if (why == DLL_PROCESS_DETACH) zynLog (atExit ? "DLL: program is exiting" : "DLL: unloaded");
-              return TRUE;
+              if (why == DLL_PROCESS_DETACH && atExit != nullptr)
+              {
+                  zynLog ("DLL: program is exiting, skipping end cleanup");
+                  return TRUE;
+              }
+              return DllMainCRTStartup (module, why, atExit);
           }
           API void* zyn_create (int rate, int buffer)                { try { return new ZynEngine (rate, buffer); } catch (...) { return nullptr; } }
           API void zyn_destroy (void* e)                             { delete static_cast<ZynEngine*> (e); }
@@ -368,7 +375,7 @@ jobs:
           target_link_libraries(ZynEngine PRIVATE -Wl,--start-group ${ZYN_LIBS} -Wl,--end-group
               ${MINGW_PREFIX}/lib/libfftw3.a ${MINGW_PREFIX}/lib/libmxml.a ${MINGW_PREFIX}/lib/liblo.a ${MINGW_PREFIX}/lib/libz.a
               ws2_32 iphlpapi winmm ole32 uuid shlwapi psapi dbghelp winpthread)
-          target_link_options(ZynEngine PRIVATE -static -static-libgcc -static-libstdc++ -mstackrealign)
+          target_link_options(ZynEngine PRIVATE -static -static-libgcc -static-libstdc++ -mstackrealign "-Wl,--entry=_ZynEntry@12")
           CM_EOF
           cd ..
           ROOT=$(cygpath -m "$PWD")
@@ -580,5 +587,5 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: zynnm-xt-j6b-vst3
+          name: zynnm-xt-j6c-vst3
           path: out/

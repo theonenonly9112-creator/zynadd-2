@@ -1,1 +1,584 @@
+name: ZYNNM XT JUCE J5 (Windows 32-bit)
 
+# J6 = VST3: engine DLL (MinGW) + plugin shell (MSVC).
+# Opens a JUCE window that plays the ZynAddSubFX sound engine.
+# Needs zynaddsubfx-3.0.3-bluegreen-theme.tar.bz2 in the repository root (same file as stage 23).
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW32
+          update: true
+          suppress-deprecation-warnings: msystem-mingw32
+          install: >-
+            base-devel
+            git
+            curl
+            tar
+            bzip2
+            zip
+            python
+            mingw-w64-i686-toolchain
+            mingw-w64-i686-cmake
+            mingw-w64-i686-ninja
+            mingw-w64-i686-zlib
+            mingw-w64-i686-pkgconf
+      - name: Build fftw
+        run: |
+          mkdir -p $HOME/deps && cd $HOME/deps
+          curl -fLO https://www.fftw.org/fftw-3.3.10.tar.gz
+          tar xzf fftw-3.3.10.tar.gz && cd fftw-3.3.10
+          ./configure --prefix=/mingw32 --enable-shared --enable-static --with-our-malloc --disable-fortran
+          make -j5 && make install
+      - name: Build mxml
+        run: |
+          cd $HOME/deps
+          curl -fLO https://github.com/michaelrsweet/mxml/releases/download/v2.12/mxml-2.12.tar.gz
+          tar xzf mxml-2.12.tar.gz && cd mxml-2.12
+          CFLAGS="-include io.h -Wno-error=implicit-function-declaration" ./configure --prefix=/mingw32 --disable-shared
+          make libmxml.a
+          cp mxml.h /mingw32/include/
+          cp libmxml.a /mingw32/lib/
+          mkdir -p /mingw32/lib/pkgconfig
+          cat > /mingw32/lib/pkgconfig/mxml.pc <<PCEOF
+          prefix=/mingw32
+          libdir=\${prefix}/lib
+          includedir=\${prefix}/include
+          Name: mxml
+          Description: Mini-XML library
+          Version: 2.12
+          Libs: -L\${libdir} -lmxml
+          Cflags: -I\${includedir}
+          PCEOF
+      - name: Build liblo
+        env:
+          CFLAGS: -O2 -Wno-error=implicit-function-declaration -Wno-error=int-conversion
+        run: |
+          cd $HOME/deps
+          curl -fLO https://github.com/radarsat1/liblo/releases/download/0.32/liblo-0.32.tar.gz
+          tar xzf liblo-0.32.tar.gz && cd liblo-0.32
+          ./configure --prefix=/mingw32 --enable-shared --enable-static --disable-tests --disable-examples --disable-tools
+          make -j5 && make install
+      - name: Get JUCE 6.0.8
+        run: |
+          git clone --depth 1 --branch 6.0.8 https://github.com/juce-framework/JUCE.git $HOME/JUCE
+          ls $HOME/JUCE | head -20
+      - name: Unpack engine source and remove its network port
+        run: |
+          tar xjf zynaddsubfx-3.0.3-bluegreen-theme.tar.bz2
+          cat > patch_mw.py <<'PATCHEOF'
+          import sys
+          p = sys.argv[1]
+          s = open(p, encoding='utf-8').read()
+          old = """    if(preferrred_port != -1)
+                  server = lo_server_new_with_proto(to_s(preferrred_port).c_str(),
+                                                    LO_UDP, liblo_error_cb);
+              else
+                  server = lo_server_new_with_proto(NULL, LO_UDP, liblo_error_cb);
+          """
+          new = """    (void)preferrred_port;
+              server = NULL; /* ZYNNM XT: no UDP port is opened, so no firewall prompt */
+          """
+          if old not in s:
+              print("PATCH DID NOT APPLY: MiddleWare.cpp server block not found"); sys.exit(1)
+          open(p, 'w', encoding='utf-8').write(s.replace(old, new, 1))
+          print("patched", p)
+          PATCHEOF
+          python3 patch_mw.py zynaddsubfx-3.0.3/src/Misc/MiddleWare.cpp
+      - name: Build the sound engine (no screen)
+        run: |
+          cd zynaddsubfx-3.0.3
+          mkdir build-engine && cd build-engine
+          cmake .. -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+            -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
+            -DCMAKE_CXX_FLAGS="-include cstdint -fno-omit-frame-pointer -mstackrealign -D_WIN32_WINNT=0x0601 -DWINVER=0x0601" \
+            -DCMAKE_C_FLAGS="-fno-omit-frame-pointer -mstackrealign -D_WIN32_WINNT=0x0601 -DWINVER=0x0601" \
+            -DGuiModule=off -DCompileTests=OFF -DPaEnable=OFF \
+            -DJackEnable=OFF -DAlsaEnable=OFF -DOssEnable=OFF > ../../engine-cmake.log 2>&1 || (tail -n 40 ../../engine-cmake.log; exit 1)
+          set +e
+          ninja -k 0 zynaddsubfx_core zynaddsubfx_nio zynaddsubfx_gui_bridge > ../../engine-build.log 2>&1
+          STATUS=$?
+          echo "================ ENGINE ERROR SUMMARY ================"
+          grep -n -E "error:|FAILED:|undefined reference|fatal error" ../../engine-build.log | head -40
+          echo "================ LAST 15 LINES ================"
+          tail -n 15 ../../engine-build.log
+          echo "ninja exit code: $STATUS"
+          exit $STATUS
+      - name: Build ZynEngine.dll (MinGW)
+        run: |
+          set -o pipefail
+          set -e
+          mkdir -p engine-dll out
+          cd engine-dll
+          cat > ZynEngine.h <<'H_EOF'
+          // ZynEngine.h - a tiny wrapper around the ZynAddSubFX sound engine.
+          // It includes NO engine headers, so JUCE code can use it without name clashes.
+          #pragma once
+
+          // Tiny diary file, so we can see how far start-up got (and why it died).
+          void zynLogInit (const char* path);
+          void zynLog (const char* message);
+
+          class ZynEngine
+          {
+          public:
+              ZynEngine (int sampleRate, int bufferSize);
+              ~ZynEngine();
+
+              // Make n samples of stereo sound.
+              void render (float* left, float* right, int numSamples);
+
+              // Change one engine setting, e.g. "/part0/Pvolume". Safe to call from the screen.
+              void setParam (const char* path, int value);
+              // Send one raw MIDI message (status byte + data bytes).
+              void midi (const unsigned char* data, int numBytes);
+
+          private:
+              struct Impl;
+              Impl* impl;
+
+              ZynEngine (const ZynEngine&) = delete;
+              ZynEngine& operator= (const ZynEngine&) = delete;
+          };
+          H_EOF
+          cat > ZynEngine.cpp <<'CPP_EOF'
+          // ZynEngine.cpp - starts the ZynAddSubFX engine inside our own program.
+          // Pattern copied from src/Plugin/ZynAddSubFX/ZynAddSubFX.cpp (the DPF plugin).
+          #include "ZynEngine.h"
+
+          #include "Misc/Master.h"
+          #include "Misc/Part.h"
+          #include "Misc/MiddleWare.h"
+          #include "Misc/Config.h"
+          #include "Misc/Util.h"
+          #include "globals.h"
+
+          #include <atomic>
+          #include <chrono>
+          #include <cstdio>
+          #include <cstring>
+          #include <map>
+          #include <mutex>
+          #include <string>
+          #include <ctime>
+          #include <thread>
+          #include <utility>
+
+          // ---- diary file ----
+          static char g_logPath[1024] = "zynnm-j5-log.txt";
+
+          void zynLogInit (const char* path)
+          {
+              std::snprintf (g_logPath, sizeof (g_logPath), "%s", path);
+              if (FILE* f = std::fopen (g_logPath, "a")) std::fclose (f);
+          }
+
+          void zynLog (const char* message)
+          {
+              if (FILE* f = std::fopen (g_logPath, "a"))
+              {
+                  std::fprintf (f, "%s\n", message);
+                  std::fflush (f);
+                  std::fclose (f);
+              }
+          }
+
+          // The engine's Nio library (InMgr.cpp) expects the program to provide this global,
+          // exactly like the original main.cpp does.
+          zyn::MiddleWare* middleware = nullptr;
+
+          struct ZynEngine::Impl
+          {
+              zyn::Config               config;
+              zyn::SYNTH_T              synth;
+              zyn::MiddleWare*          middleware = nullptr;
+              std::atomic<zyn::Master*> master { nullptr };
+              std::atomic<bool>         running { false };
+              std::thread               worker;
+              unsigned                  sampleRate = 44100;
+              std::mutex                 queueLock;
+              std::map<std::string, int> queue;   // only the newest value of each setting is kept
+
+              // The middleware may replace the Master (for example when a file is loaded).
+              static void masterChanged (void* self, zyn::Master* m)
+              {
+                  static_cast<Impl*> (self)->master.store (m);
+                  m->setMasterChangedCallback (masterChanged, self);
+              }
+          };
+
+          ZynEngine::ZynEngine (int sampleRate, int bufferSize)
+              : impl (new Impl)
+          {
+              zynLog ("ZynEngine: Config and SYNTH_T created");
+              impl->sampleRate        = (unsigned) sampleRate;
+              impl->synth.samplerate  = (unsigned) sampleRate;
+              impl->synth.buffersize  = bufferSize;
+              impl->synth.alias();
+
+              zyn::sprng ((zyn::prng_t) std::time (nullptr));
+
+              // No UDP port is opened (patched out of MiddleWare.cpp), so no firewall prompt.
+              zynLog ("ZynEngine: creating MiddleWare");
+              impl->middleware = new zyn::MiddleWare (std::move (impl->synth), &impl->config);
+              zynLog ("ZynEngine: MiddleWare created");
+              ::middleware = impl->middleware;
+              Impl::masterChanged (impl, impl->middleware->spawnMaster());
+              zynLog ("ZynEngine: Master created");
+
+              impl->running = true;
+              zynLog ("ZynEngine: starting middleware thread");
+              impl->worker  = std::thread ([this]
+              {
+                  while (impl->running)
+                  {
+                      std::map<std::string, int> changes;
+                      {
+                          std::lock_guard<std::mutex> lock (impl->queueLock);
+                          changes.swap (impl->queue);
+                      }
+                      for (const auto& c : changes)
+                          if (c.first.find ("/prepare") != std::string::npos)   // rebuild the waveform
+                              impl->middleware->transmitMsg (c.first.c_str(), "");
+                          else if (c.first.find ("PStereo") != std::string::npos || c.first.find ("Hrandgrouping") != std::string::npos
+                || c.first.find ("Enabled") != std::string::npos || c.first.find ("Presonance") != std::string::npos)
+                              impl->middleware->transmitMsg (c.first.c_str(), c.second ? "T" : "F");   // on/off switch
+                          else if (c.first.find ("Lfo/Pfreq") != std::string::npos)   // LFO speed is a decimal, 0 to 1
+                impl->middleware->transmitMsg (c.first.c_str(), "f", c.second / 127.0f);
+            else
+                impl->middleware->transmitMsg (c.first.c_str(), "i", c.second);
+                      try { impl->middleware->tick(); } catch (...) {}
+                      std::this_thread::sleep_for (std::chrono::milliseconds (1));
+                  }
+              });
+          }
+
+          ZynEngine::~ZynEngine()
+          {
+              zynLog ("close: stopping engine thread");
+              impl->running = false;
+              if (impl->worker.joinable())
+                  impl->worker.join();
+              zynLog ("close: thread stopped, deleting engine");
+
+              impl->master.store (nullptr);
+              ::middleware = nullptr;
+              delete impl->middleware;
+              delete impl;
+              zynLog ("close: engine deleted");
+          }
+
+          void ZynEngine::setParam (const char* path, int value)
+          {
+              std::lock_guard<std::mutex> lock (impl->queueLock);
+              impl->queue[path] = value;
+          }
+          void ZynEngine::render (float* left, float* right, int numSamples)
+          {
+              static bool firstRender = true;
+              if (firstRender) { firstRender = false; zynLog ("ZynEngine: first render call"); }
+
+              zyn::Master* m = impl->master.load();
+
+              if (m == nullptr)
+              {
+                  std::memset (left,  0, sizeof (float) * (size_t) numSamples);
+                  std::memset (right, 0, sizeof (float) * (size_t) numSamples);
+                  return;
+              }
+
+              m->GetAudioOutSamples ((size_t) numSamples, impl->sampleRate, left, right);
+          }
+
+          void ZynEngine::midi (const unsigned char* d, int size)
+          {
+              zyn::Master* m = impl->master.load();
+              if (m == nullptr || size < 1 || d[0] < 0x80 || d[0] >= 0xF0)
+                  return;
+
+              const unsigned status  = d[0] & 0xF0;
+              const char     channel = (char) (d[0] & 0x0F);
+              const int      d1      = size > 1 ? d[1] : 0;
+              const int      d2      = size > 2 ? d[2] : 0;
+
+              switch (status)
+              {
+                  case 0x80: m->noteOff (channel, (char) d1); break;
+                  case 0x90: m->noteOn  (channel, (char) d1, (char) d2); break;
+                  case 0xA0: m->polyphonicAftertouch (channel, (char) d1, (char) d2); break;
+                  case 0xB0: m->setController (channel, d1, d2); break;
+                  case 0xC0:
+                      for (int i = 0; i < NUM_MIDI_PARTS; ++i)
+                          if (m->part[i]->Prcvchn == channel)
+                              impl->middleware->pendingSetProgram (i, d1);
+                      break;
+                  case 0xE0: m->setController (channel, zyn::C_pitchwheel, ((d2 << 7) | d1) - 8192); break;
+                  default: break;
+              }
+          }
+          CPP_EOF
+          cat > capi.cpp <<'API_EOF'
+          // C doorway, so a plugin built with another compiler can use the engine.
+          #include "ZynEngine.h"
+          #include <windows.h>
+          #include <csignal>
+          #include <cstdlib>
+          #include <exception>
+          #define API extern "C" __declspec(dllexport)
+          static void onAbort (int)  { zynLog ("CRASH: abort() was called"); }
+          static void onTerminate()  { zynLog ("CRASH: std::terminate (C++ error or unjoined thread)"); std::abort(); }
+          API void zyn_log_init (const char* p)
+          {
+              zynLogInit (p);
+              zynLog ("---- engine DLL ready ----");
+              std::signal (SIGABRT, onAbort);
+              std::set_terminate (onTerminate);
+          }
+          extern "C" BOOL WINAPI DllMain (HINSTANCE, DWORD why, LPVOID atExit)
+          {
+              if (why == DLL_PROCESS_DETACH) zynLog (atExit ? "DLL: program is exiting" : "DLL: unloaded");
+              return TRUE;
+          }
+          API void* zyn_create (int rate, int buffer)                { try { return new ZynEngine (rate, buffer); } catch (...) { return nullptr; } }
+          API void zyn_destroy (void* e)                             { delete static_cast<ZynEngine*> (e); }
+          API void zyn_render (void* e, float* l, float* r, int n)   { static_cast<ZynEngine*> (e)->render (l, r, n); }
+          API void zyn_set (void* e, const char* path, int v)        { static_cast<ZynEngine*> (e)->setParam (path, v); }
+          API void zyn_midi (void* e, const unsigned char* d, int n) { static_cast<ZynEngine*> (e)->midi (d, n); }
+          API_EOF
+          cat > CMakeLists.txt <<'CM_EOF'
+          cmake_minimum_required(VERSION 3.15)
+          project(ZynEngineDll CXX)
+          set(CMAKE_CXX_STANDARD 14)
+          add_library(ZynEngine SHARED ZynEngine.cpp capi.cpp)
+          set_target_properties(ZynEngine PROPERTIES PREFIX "")
+          target_compile_definitions(ZynEngine PRIVATE ${ZYN_DEFS})
+          target_include_directories(ZynEngine PRIVATE "${ZYN_ROOT}/src" "${ZYN_BUILD}/src" "${ZYN_ROOT}/rtosc/include")
+          target_link_libraries(ZynEngine PRIVATE -Wl,--start-group ${ZYN_LIBS} -Wl,--end-group
+              ${MINGW_PREFIX}/lib/libfftw3.a ${MINGW_PREFIX}/lib/libmxml.a ${MINGW_PREFIX}/lib/liblo.a ${MINGW_PREFIX}/lib/libz.a
+              ws2_32 iphlpapi winmm ole32 uuid shlwapi psapi dbghelp winpthread)
+          target_link_options(ZynEngine PRIVATE -static -static-libgcc -static-libstdc++ -mstackrealign)
+          CM_EOF
+          cd ..
+          ROOT=$(cygpath -m "$PWD")
+          ENG="$ROOT/zynaddsubfx-3.0.3/build-engine"
+          ZYN_LIBS=$(find "$ENG" -name '*.a' -exec cygpath -m {} \; | sort | tr '\n' ';')
+          ZYN_DEFS=$(python3 - <<'DEF_EOF'
+          import json, re
+          cc = json.load(open("zynaddsubfx-3.0.3/build-engine/compile_commands.json"))
+          cmd = next(e["command"] for e in cc if e["file"].endswith("Master.cpp"))
+          print(";".join(sorted({t[2:] for t in cmd.split() if re.fullmatch(r"-D[A-Za-z_0-9]+(=[A-Za-z_0-9]+)?", t)})))
+          DEF_EOF
+          )
+          cmake -S engine-dll -B build-dll -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+            -DCMAKE_CXX_FLAGS="-include cstdint -mstackrealign -D_WIN32_WINNT=0x0601 -DWINVER=0x0601" \
+            -DZYN_ROOT="$ROOT/zynaddsubfx-3.0.3" -DZYN_BUILD="$ENG" -DZYN_LIBS="$ZYN_LIBS" -DZYN_DEFS="$ZYN_DEFS" \
+            -DMINGW_PREFIX=$(cygpath -m /mingw32) 2>&1 | tee out/dll-cmake.log
+          ninja -C build-dll 2>&1 | tee out/dll-build.log
+          cp build-dll/ZynEngine.dll out/
+          objdump -p out/ZynEngine.dll | grep "DLL Name" | tee out/dlls-needed.txt
+      - name: Build the VST3 (MSVC)
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p plugin out
+          cd plugin
+          cat > Plugin.cpp <<'PL_EOF'
+          // J6 VST3 shell (built with MSVC). The sound engine lives in ZynEngine.dll (built with MinGW).
+          #include <JuceHeader.h>
+
+          struct Spec { const char* name; const char* path; int def; int max; };
+          static const Spec specs[] = {
+              {"Amp Volume", "/part0/kit0/adpars/GlobalPar/PVolume", 90, 127},
+              {"Amp Pan", "/part0/kit0/adpars/GlobalPar/PPanning", 64, 127},
+              {"Amp Vel.Sns", "/part0/kit0/adpars/GlobalPar/PAmpVelocityScaleFunction", 64, 127},
+              {"Amp P.Str", "/part0/kit0/adpars/GlobalPar/PPunchStrength", 0, 127},
+              {"Amp P.Time", "/part0/kit0/adpars/GlobalPar/PPunchTime", 60, 127},
+              {"Amp P.Strch", "/part0/kit0/adpars/GlobalPar/PPunchStretch", 64, 127},
+              {"Amp P.Vel", "/part0/kit0/adpars/GlobalPar/PPunchVelocitySensing", 72, 127},
+              {"Amp Attack", "/part0/kit0/adpars/GlobalPar/AmpEnvelope/PA_dt", 0, 127},
+              {"Amp Decay", "/part0/kit0/adpars/GlobalPar/AmpEnvelope/PD_dt", 40, 127},
+              {"Amp Sustain", "/part0/kit0/adpars/GlobalPar/AmpEnvelope/PS_val", 127, 127},
+              {"Amp Release", "/part0/kit0/adpars/GlobalPar/AmpEnvelope/PR_dt", 25, 127},
+              {"Amp LFO Spd", "/part0/kit0/adpars/GlobalPar/AmpLfo/Pfreq", 80, 127},
+              {"Amp LFO Dep", "/part0/kit0/adpars/GlobalPar/AmpLfo/Pintensity", 0, 127},
+              {"Amp LFO Dly", "/part0/kit0/adpars/GlobalPar/AmpLfo/Pdelay", 0, 127},
+              {"Freq Detune", "/part0/kit0/adpars/GlobalPar/PDetune", 8192, 16383},
+              {"Freq RelBW", "/part0/kit0/adpars/GlobalPar/PBandwidth", 64, 127},
+              {"Freq A.Value", "/part0/kit0/adpars/GlobalPar/FreqEnvelope/PA_val", 64, 127},
+              {"Freq Attack", "/part0/kit0/adpars/GlobalPar/FreqEnvelope/PA_dt", 50, 127},
+              {"Freq Release", "/part0/kit0/adpars/GlobalPar/FreqEnvelope/PR_dt", 60, 127},
+              {"Freq R.Value", "/part0/kit0/adpars/GlobalPar/FreqEnvelope/PR_val", 64, 127},
+              {"Freq LFO Spd", "/part0/kit0/adpars/GlobalPar/FreqLfo/Pfreq", 70, 127},
+              {"Freq LFO Dep", "/part0/kit0/adpars/GlobalPar/FreqLfo/Pintensity", 0, 127},
+              {"Freq LFO Dly", "/part0/kit0/adpars/GlobalPar/FreqLfo/Pdelay", 0, 127},
+              {"Part Vol", "/part0/Pvolume", 96, 127},
+              {"Part Pan", "/part0/Ppanning", 64, 127},
+              {"Filter Cutoff", "/part0/kit0/adpars/GlobalPar/GlobalFilter/Pfreq", 94, 127},
+              {"Filter Reson.", "/part0/kit0/adpars/GlobalPar/GlobalFilter/Pq", 40, 127},
+              {"Filter V.Amount", "/part0/kit0/adpars/GlobalPar/PFilterVelocityScale", 64, 127},
+              {"Filter V.Sense", "/part0/kit0/adpars/GlobalPar/PFilterVelocityScaleFunction", 64, 127},
+              {"Filter A.Value", "/part0/kit0/adpars/GlobalPar/FilterEnvelope/PA_val", 64, 127},
+              {"Filter Attack", "/part0/kit0/adpars/GlobalPar/FilterEnvelope/PA_dt", 40, 127},
+              {"Filter D.Value", "/part0/kit0/adpars/GlobalPar/FilterEnvelope/PD_val", 64, 127},
+              {"Filter Decay", "/part0/kit0/adpars/GlobalPar/FilterEnvelope/PD_dt", 70, 127},
+              {"Filter Release", "/part0/kit0/adpars/GlobalPar/FilterEnvelope/PR_dt", 60, 127},
+              {"Filter R.Value", "/part0/kit0/adpars/GlobalPar/FilterEnvelope/PR_val", 64, 127},
+              {"Filter LFO Spd", "/part0/kit0/adpars/GlobalPar/FilterLfo/Pfreq", 80, 127},
+              {"Filter LFO Dep", "/part0/kit0/adpars/GlobalPar/FilterLfo/Pintensity", 0, 127},
+              {"Filter LFO Dly", "/part0/kit0/adpars/GlobalPar/FilterLfo/Pdelay", 0, 127},
+          };
+
+          struct Engine   // the functions inside ZynEngine.dll
+          {
+              void (*logInit) (const char*) = nullptr;
+              void* (*create) (int, int) = nullptr;
+              void (*destroy) (void*) = nullptr;
+              void (*render) (void*, float*, float*, int) = nullptr;
+              void (*set) (void*, const char*, int) = nullptr;
+              void (*midi) (void*, const unsigned char*, int) = nullptr;
+              bool ok = false;
+
+              Engine()
+              {
+                  static auto* dll = new juce::DynamicLibrary();   // stays loaded on purpose
+                  const auto file = juce::File::getSpecialLocation (juce::File::currentExecutableFile).getSiblingFile ("ZynEngine.dll");
+                  if (dll->getNativeHandle() == nullptr && ! dll->open (file.getFullPathName())) return;
+                  logInit = reinterpret_cast<decltype (logInit)> (dll->getFunction ("zyn_log_init"));
+                  create  = reinterpret_cast<decltype (create)>  (dll->getFunction ("zyn_create"));
+                  destroy = reinterpret_cast<decltype (destroy)> (dll->getFunction ("zyn_destroy"));
+                  render  = reinterpret_cast<decltype (render)>  (dll->getFunction ("zyn_render"));
+                  set     = reinterpret_cast<decltype (set)>     (dll->getFunction ("zyn_set"));
+                  midi    = reinterpret_cast<decltype (midi)>    (dll->getFunction ("zyn_midi"));
+                  ok = logInit && create && destroy && render && set && midi;
+                  if (ok) logInit (juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("zynnm-j6-log.txt").getFullPathName().toRawUTF8());
+              }
+          };
+
+          class ZynPlugin : public juce::AudioProcessor
+          {
+          public:
+              ZynPlugin() : juce::AudioProcessor (BusesProperties().withOutput ("Output", juce::AudioChannelSet::stereo(), true))
+              {
+                  int i = 0;
+                  for (const auto& s : specs)   // every setting becomes an automatable plugin parameter
+                  {
+                      auto* p = new juce::AudioParameterInt ("p" + juce::String (i++), s.name, 0, s.max, s.def);
+                      addParameter (p);
+                      params.push_back (p);
+                      sent.push_back (s.def);
+                  }
+              }
+              ~ZynPlugin() override { close(); }
+
+              void prepareToPlay (double sampleRate, int) override
+              {
+                  const int rate = (int) sampleRate;
+                  if (engine && rate == currentRate) return;
+                  close();
+                  if (! api.ok) return;
+                  engine = api.create (rate, 128);
+                  currentRate = rate;
+                  for (size_t i = 0; i < params.size(); ++i) sent[i] = specs[i].def;
+              }
+              void releaseResources() override {}
+
+              void processBlock (juce::AudioBuffer<float>& audio, juce::MidiBuffer& midi) override
+              {
+                  audio.clear();
+                  if (engine == nullptr || audio.getNumChannels() < 2) return;
+                  for (size_t i = 0; i < params.size(); ++i)   // pass on knob moves and automation
+                  {
+                      const int v = params[i]->get();
+                      if (v != sent[i]) { api.set (engine, specs[i].path, v); sent[i] = v; }
+                  }
+                  float* l = audio.getWritePointer (0);
+                  float* r = audio.getWritePointer (1);
+                  const int total = audio.getNumSamples();
+                  int done = 0;
+                  for (const auto m : midi)
+                  {
+                      const int at = juce::jlimit (done, total, m.samplePosition);
+                      if (at > done) api.render (engine, l + done, r + done, at - done);
+                      done = at;
+                      api.midi (engine, m.data, m.numBytes);
+                  }
+                  if (total > done) api.render (engine, l + done, r + done, total - done);
+              }
+
+              void getStateInformation (juce::MemoryBlock& out) override   // saved inside the FL project
+              {
+                  juce::XmlElement xml ("ZYNNM");
+                  for (auto* p : params) xml.setAttribute (p->paramID, p->get());
+                  copyXmlToBinary (xml, out);
+              }
+              void setStateInformation (const void* data, int size) override
+              {
+                  if (auto xml = getXmlFromBinary (data, size))
+                      for (auto* p : params) *p = xml->getIntAttribute (p->paramID, p->get());
+              }
+
+              bool isBusesLayoutSupported (const BusesLayout& l) const override { return l.getMainOutputChannelSet() == juce::AudioChannelSet::stereo(); }
+              juce::AudioProcessorEditor* createEditor() override    { return new juce::GenericAudioProcessorEditor (*this); }
+              bool hasEditor() const override                        { return true; }
+              const juce::String getName() const override            { return JucePlugin_Name; }
+              bool acceptsMidi() const override                      { return true; }
+              bool producesMidi() const override                     { return false; }
+              double getTailLengthSeconds() const override           { return 2.0; }
+              int getNumPrograms() override                          { return 1; }
+              int getCurrentProgram() override                       { return 0; }
+              void setCurrentProgram (int) override                  {}
+              const juce::String getProgramName (int) override       { return {}; }
+              void changeProgramName (int, const juce::String&) override {}
+
+          private:
+              void close() { if (engine) api.destroy (engine); engine = nullptr; }
+
+              Engine api;
+              void* engine = nullptr;
+              int currentRate = 0;
+              std::vector<juce::AudioParameterInt*> params;
+              std::vector<int> sent;
+          };
+
+          juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter() { return new ZynPlugin(); }
+          PL_EOF
+          cat > CMakeLists.txt <<'CM_EOF'
+          cmake_minimum_required(VERSION 3.15)
+          set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded")
+          project(ZynVst VERSION 0.0.6 LANGUAGES C CXX)
+          set(CMAKE_CXX_STANDARD 14)
+          add_subdirectory("${JUCE_DIR}" juce)
+          juce_add_plugin(ZynVst PRODUCT_NAME "ZYNNM XT" COMPANY_NAME "ZYNNM"
+              PLUGIN_MANUFACTURER_CODE Znnm PLUGIN_CODE Zxt6 FORMATS VST3
+              IS_SYNTH TRUE NEEDS_MIDI_INPUT TRUE COPY_PLUGIN_AFTER_BUILD FALSE)
+          juce_generate_juce_header(ZynVst)
+          target_sources(ZynVst PRIVATE Plugin.cpp)
+          target_compile_definitions(ZynVst PUBLIC JUCE_VST3_CAN_REPLACE_VST2=0 JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0
+              JUCE_USE_DIRECTWRITE=0 _WIN32_WINNT=0x0601 WINVER=0x0601)
+          target_link_libraries(ZynVst PRIVATE juce::juce_audio_processors)
+          CM_EOF
+          cd ..
+          git clone --depth 1 --branch 6.0.8 https://github.com/juce-framework/JUCE.git juce-msvc
+          cmake -S plugin -B build-plugin -G "Visual Studio 17 2022" -A Win32 -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+            -DJUCE_DIR="$(pwd -W)/juce-msvc" 2>&1 | tee out/vst-cmake.log
+          cmake --build build-plugin --config Release 2>&1 | tee out/vst-build.log
+          PLUGIN=$(find build-plugin -type f -name '*.vst3' | head -n 1)
+          test -n "$PLUGIN"
+          cp "$PLUGIN" "out/ZYNNM-XT.vst3"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: zynnm-xt-j6b-vst3
+          path: out/

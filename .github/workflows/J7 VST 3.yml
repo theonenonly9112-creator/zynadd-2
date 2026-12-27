@@ -3236,7 +3236,7 @@ jobs:
                   midi    = reinterpret_cast<decltype (midi)>    (dll->getFunction ("zyn_midi"));
                   wave = reinterpret_cast<decltype (wave)> (dll->getFunction ("zyn_wave"));
                   ok = wave && logInit && create && destroy && render && set && midi;
-                  if (ok) logInit (juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("zynnm-j21-log.txt").getFullPathName().toRawUTF8());
+                  if (ok) logInit (juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("zynnm-j21b-log.txt").getFullPathName().toRawUTF8());
               }
           };
 
@@ -3404,10 +3404,10 @@ jobs:
               {
                   if (! plugin.screen)
                       plugin.screen = std::make_unique<ZynScreen> (plugin.keyState,
-                          [this] (const char* path, int v) { plugin.fromScreen (path, v); });
+                          [p = &plugin] (const char* path, int v) { p->fromScreen (path, v); });
                   addAndMakeVisible (*plugin.screen);
-                  plugin.screen->setWaveSource ([this] (int s, float* o) { return plugin.wave (s, o); });
-                  plugin.screen->refresh = [this] { plugin.reload = true; };
+                  plugin.screen->setWaveSource ([p = &plugin] (int s, float* o) { return p->wave (s, o); });
+                  plugin.screen->refresh = [p = &plugin] { p->reload = true; };
               }
               void restoreScreen()
               {
@@ -3426,7 +3426,7 @@ jobs:
                   if (plugin.kit == 0)
                       for (size_t i = 0; i < plugin.params.size(); ++i) view[specs[i].path] = plugin.params[i]->get();
                   plugin.screen->restore (view);
-                  plugin.screen->showKit ([this] (int r) { plugin.kit = r; plugin.rebuild = true; }, plugin.kit, copy);
+                  plugin.screen->showKit ([p = &plugin] (int r) { p->kit = r; p->rebuild = true; }, plugin.kit, copy);
               }
 
               void timerCallback() override
@@ -3477,5 +3477,5 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: zynnm-xt-j21-vst3
+          name: zynnm-xt-j21b-vst3
           path: out/

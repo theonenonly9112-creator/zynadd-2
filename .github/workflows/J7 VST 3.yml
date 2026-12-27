@@ -172,6 +172,8 @@ jobs:
           #include <cstdio>
           #include <cstring>
           #include <map>
+          #include <array>
+          #include <vector>
           #include <mutex>
           #include <string>
           #include <cstdlib>
@@ -452,6 +454,8 @@ jobs:
           // J20 VST3: the standalone screens inside the plugin. Sound engine = ZynEngine.dll.
           #include <JuceHeader.h>
           #include <map>
+          #include <array>
+          #include <vector>
           #include <cstring>
 
           // What the screens talk to (the real engine is in the DLL).
@@ -2700,6 +2704,168 @@ jobs:
               juce::Slider slider[num];
               juce::Label name[num];
           };
+          // Every envelope of the synth, with its graph.
+          class EnvPage : public juce::Component
+          {
+              struct E { juce::String title, root; int kind; };   // kind: 0 amplitude, 1 pitch/bandwidth, 2 filter
+
+          public:
+              EnvPage (std::unique_ptr<ZynEngine>& e) : engine (e)
+              {
+                  setOpaque (true);
+                  const juce::String kit ("/part0/kit0/"), add (kit + "adpars/GlobalPar/");
+                  const auto put = [this] (juce::String title, juce::String root, int kind) { envs.push_back ({ title, root, kind }); };
+                  put ("ADD amplitude", add + "AmpEnvelope/", 0);
+                  put ("ADD frequency", add + "FreqEnvelope/", 1);
+                  put ("ADD filter", add + "FilterEnvelope/", 2);
+                  for (int v = 0; v < 8; ++v)
+                  {
+                      const auto r = kit + "adpars/VoicePar" + juce::String (v) + "/";
+                      const auto n = "Voice " + juce::String (v + 1) + " ";
+                      put (n + "amplitude", r + "AmpEnvelope/", 0);
+                      put (n + "frequency", r + "FreqEnvelope/", 1);
+                      put (n + "filter", r + "FilterEnvelope/", 2);
+                      put (n + "modulator", r + "FMAmpEnvelope/", 0);
+                  }
+                  put ("SUB amplitude", kit + "subpars/AmpEnvelope/", 0);
+                  put ("SUB frequency", kit + "subpars/FreqEnvelope/", 1);
+                  put ("SUB bandwidth", kit + "subpars/BandWidthEnvelope/", 1);
+                  put ("SUB filter", kit + "subpars/GlobalFilterEnvelope/", 2);
+                  put ("PAD amplitude", kit + "padpars/AmpEnvelope/", 0);
+                  put ("PAD frequency", kit + "padpars/FreqEnvelope/", 1);
+                  put ("PAD filter", kit + "padpars/FilterEnvelope/", 2);
+                  for (size_t i = 0; i < envs.size(); ++i)
+                  {
+                      box.addItem (envs[i].title, (int) i + 1);
+                      std::array<int, 6> d;
+                      if (envs[i].kind == 0)      d = { 0, 40, 127, 25, 0, 0 };
+                      else if (envs[i].kind == 1) d = { 64, 50, 60, 64, 0, 0 };
+                      else                        d = { 64, 40, 64, 70, 60, 64 };
+                      values.push_back (d);
+                  }
+                  box.setSelectedId (1, juce::dontSendNotification);
+                  box.onChange = [this] { show(); };
+                  box.setWantsKeyboardFocus (false);
+                  addAndMakeVisible (box);
+                  for (int k = 0; k < 6; ++k)
+                  {
+                      auto& s = knob[k];
+                      s.setSliderStyle (juce::Slider::RotaryHorizontalVerticalDrag);
+                      s.setTextBoxStyle (juce::Slider::TextBoxBelow, true, 46, 14);
+                      s.setRange (0.0, 127.0, 1.0);
+                      s.setWantsKeyboardFocus (false);
+                      s.onValueChange = [this, k]
+                      {
+                          values[(size_t) cur()][(size_t) k] = (int) knob[k].getValue();
+                          if (engine) engine->setParam ((envs[(size_t) cur()].root + leaf (cur(), k)).toRawUTF8(), (int) knob[k].getValue());
+                          repaint();
+                      };
+                      name[k].setJustificationType (juce::Justification::centred);
+                      addChildComponent (s);
+                      addChildComponent (name[k]);
+                  }
+                  show();
+              }
+
+              void load (const std::map<juce::String, int>& saved)
+              {
+                  for (size_t i = 0; i < envs.size(); ++i)
+                      for (int k = 0; k < count (envs[i].kind); ++k)
+                          fetch (saved, envs[i].root + leaf ((int) i, k), values[i][(size_t) k]);
+                  show();
+              }
+
+              void paint (juce::Graphics& g) override
+              {
+                  g.fillAll (juce::Colour (0xff101c48));
+                  const juce::Rectangle<float> a (12.0f, 40.0f, getWidth() - 24.0f, 220.0f);
+                  g.setColour (juce::Colour (0xff070d28));
+                  g.fillRect (a);
+                  const int kind = envs[(size_t) cur()].kind;
+                  const auto& v = values[(size_t) cur()];
+                  const float seg = a.getWidth() / 4.0f, top = a.getY() + 10.0f, bot = a.getBottom() - 10.0f, mid = a.getCentreY();
+                  const auto w = [seg] (int n) { return seg * n / 127.0f; };
+                  const auto y = [bot, top] (int n) { return bot - (bot - top) * n / 127.0f; };
+                  juce::Path p;
+                  float x = a.getX();
+                  const auto to = [&] (float dx, float py) { x += dx; p.lineTo (x, py); };
+                  if (kind == 0)
+                  {
+                      p.startNewSubPath (x, bot);
+                      to (w (v[0]), top);
+                      to (w (v[1]), y (v[2]));
+                      to (seg, y (v[2]));
+                      to (w (v[3]), bot);
+                  }
+                  else if (kind == 1)
+                  {
+                      p.startNewSubPath (x, y (v[0]));
+                      to (w (v[1]), mid);
+                      to (seg, mid);
+                      to (w (v[2]), y (v[3]));
+                  }
+                  else
+                  {
+                      p.startNewSubPath (x, y (v[0]));
+                      to (w (v[1]), y (v[2]));
+                      to (w (v[3]), mid);
+                      to (seg, mid);
+                      to (w (v[4]), y (v[5]));
+                  }
+                  g.setColour (juce::Colour (0xff2a3c70));
+                  g.drawHorizontalLine ((int) mid, a.getX(), a.getRight());
+                  g.setColour (juce::Colour (0xff1fd18a));
+                  g.strokePath (p, juce::PathStrokeType (2.0f));
+                  g.setColour (juce::Colours::white);
+                  g.setFont (12.0f);
+                  g.drawText ("Shape sketch. A knob you have not touched may differ from the engine's value.", 260, 8, 640, 22, juce::Justification::left);
+              }
+
+              void resized() override
+              {
+                  box.setBounds (12, 8, 230, 24);
+                  for (int k = 0; k < 6; ++k)
+                  {
+                      name[k].setBounds (40 + k * 150, 272, 90, 16);
+                      knob[k].setBounds (40 + k * 150, 290, 90, 90);
+                  }
+              }
+
+          private:
+              int cur() const { return juce::jlimit (0, (int) envs.size() - 1, box.getSelectedId() - 1); }
+              static int count (int kind) { return kind == 2 ? 6 : 4; }
+              juce::String leaf (int i, int k) const
+              {
+                  static const char* n[3][6] = { { "PA_dt", "PD_dt", "PS_val", "PR_dt", "", "" },
+                                                 { "PA_val", "PA_dt", "PR_dt", "PR_val", "", "" },
+                                                 { "PA_val", "PA_dt", "PD_val", "PD_dt", "PR_dt", "PR_val" } };
+                  return n[envs[(size_t) i].kind][k];
+              }
+              void show()
+              {
+                  static const char* n[3][6] = { { "Attack", "Decay", "Sustain", "Release", "", "" },
+                                                 { "A.Value", "Attack", "Release", "R.Value", "", "" },
+                                                 { "A.Value", "Attack", "D.Value", "Decay", "Release", "R.Value" } };
+                  const int kind = envs[(size_t) cur()].kind;
+                  for (int k = 0; k < 6; ++k)
+                  {
+                      const bool used = k < count (kind);
+                      knob[k].setVisible (used);
+                      name[k].setVisible (used);
+                      name[k].setText (n[kind][k], juce::dontSendNotification);
+                      if (used) knob[k].setValue (values[(size_t) cur()][(size_t) k], juce::dontSendNotification);
+                  }
+                  repaint();
+              }
+
+              std::unique_ptr<ZynEngine>& engine;
+              std::vector<E> envs;
+              std::vector<std::array<int, 6>> values;
+              juce::ComboBox box;
+              juce::Slider knob[6];
+              juce::Label name[6];
+          };
+
           class ZynScreen : public juce::Component
           {
           public:
@@ -2784,6 +2950,10 @@ jobs:
                   addChildComponent (resonPage);
                   addChildComponent (kitPage);
                   addChildComponent (ctrlPage);
+                  addChildComponent (envPage);
+                  envTab.setWantsKeyboardFocus (false);
+                  addAndMakeVisible (envTab);
+                  envTab.onClick = [this] { if (refresh) refresh(); showOnly (envPage); };
                   for (auto* b : { &kitTab, &ctrlTab })
                   {
                       b->setWantsKeyboardFocus (false);
@@ -2804,7 +2974,7 @@ jobs:
                   moreTab.setMouseClickGrabsKeyboardFocus (false);
                   addAndMakeVisible (moreTab);
                   moreTab.onClick = [this]
-                  { kitPage.setVisible (false); ctrlPage.setVisible (false); shapePage.setVisible (false); resonPage.setVisible (false);
+                  { if (envPage.isVisible() && refresh) refresh(); envPage.setVisible (false); kitPage.setVisible (false); ctrlPage.setVisible (false); shapePage.setVisible (false); resonPage.setVisible (false);
                       for (auto* p : { (juce::Component*) &voices, (juce::Component*) &oscil, (juce::Component*) &subPage, (juce::Component*) &padPage,
                                        (juce::Component*) &fxPage, (juce::Component*) &masterPage, (juce::Component*) &modPage })
                           p->setVisible (false);
@@ -2815,7 +2985,7 @@ jobs:
                   modTab.setMouseClickGrabsKeyboardFocus (false);
                   addAndMakeVisible (modTab);
                   modTab.onClick = [this]
-                  { kitPage.setVisible (false); ctrlPage.setVisible (false); shapePage.setVisible (false); resonPage.setVisible (false); morePage.setVisible (false);
+                  { if (envPage.isVisible() && refresh) refresh(); envPage.setVisible (false); kitPage.setVisible (false); ctrlPage.setVisible (false); shapePage.setVisible (false); resonPage.setVisible (false); morePage.setVisible (false);
                       for (auto* p : { (juce::Component*) &voices, (juce::Component*) &oscil, (juce::Component*) &subPage,
                                        (juce::Component*) &padPage, (juce::Component*) &fxPage, (juce::Component*) &masterPage })
                           p->setVisible (false);
@@ -2826,7 +2996,7 @@ jobs:
                   masterTab.setMouseClickGrabsKeyboardFocus (false);
                   addAndMakeVisible (masterTab);
                   masterTab.onClick = [this]
-                  { kitPage.setVisible (false); ctrlPage.setVisible (false); shapePage.setVisible (false); resonPage.setVisible (false); morePage.setVisible (false); modPage.setVisible (false);
+                  { if (envPage.isVisible() && refresh) refresh(); envPage.setVisible (false); kitPage.setVisible (false); ctrlPage.setVisible (false); shapePage.setVisible (false); resonPage.setVisible (false); morePage.setVisible (false); modPage.setVisible (false);
                       for (auto* p : { (juce::Component*) &voices, (juce::Component*) &oscil, (juce::Component*) &subPage,
                                        (juce::Component*) &padPage, (juce::Component*) &fxPage })
                           p->setVisible (false);
@@ -2836,21 +3006,21 @@ jobs:
                   fxTab.setWantsKeyboardFocus (false);
                   fxTab.setMouseClickGrabsKeyboardFocus (false);
                   addAndMakeVisible (fxTab);
-                  fxTab.onClick = [this] { kitPage.setVisible (false); ctrlPage.setVisible (false); shapePage.setVisible (false); resonPage.setVisible (false); morePage.setVisible (false); modPage.setVisible (false); masterPage.setVisible (false); voices.setVisible (false); oscil.setVisible (false); subPage.setVisible (false); padPage.setVisible (false); fxPage.setVisible (true); fxPage.toFront (false); };
+                  fxTab.onClick = [this] { if (envPage.isVisible() && refresh) refresh(); envPage.setVisible (false); kitPage.setVisible (false); ctrlPage.setVisible (false); shapePage.setVisible (false); resonPage.setVisible (false); morePage.setVisible (false); modPage.setVisible (false); masterPage.setVisible (false); voices.setVisible (false); oscil.setVisible (false); subPage.setVisible (false); padPage.setVisible (false); fxPage.setVisible (true); fxPage.toFront (false); };
                   padTab.setWantsKeyboardFocus (false);
                   padTab.setMouseClickGrabsKeyboardFocus (false);
                   addAndMakeVisible (padTab);
-                  padTab.onClick = [this] { kitPage.setVisible (false); ctrlPage.setVisible (false); shapePage.setVisible (false); resonPage.setVisible (false); morePage.setVisible (false); modPage.setVisible (false); masterPage.setVisible (false); fxPage.setVisible (false); voices.setVisible (false); oscil.setVisible (false); subPage.setVisible (false); padPage.setVisible (true); padPage.toFront (false); };
+                  padTab.onClick = [this] { if (envPage.isVisible() && refresh) refresh(); envPage.setVisible (false); kitPage.setVisible (false); ctrlPage.setVisible (false); shapePage.setVisible (false); resonPage.setVisible (false); morePage.setVisible (false); modPage.setVisible (false); masterPage.setVisible (false); fxPage.setVisible (false); voices.setVisible (false); oscil.setVisible (false); subPage.setVisible (false); padPage.setVisible (true); padPage.toFront (false); };
                   subTab.setWantsKeyboardFocus (false);
                   subTab.setMouseClickGrabsKeyboardFocus (false);
                   addAndMakeVisible (subTab);
-                  subTab.onClick = [this] { kitPage.setVisible (false); ctrlPage.setVisible (false); shapePage.setVisible (false); resonPage.setVisible (false); morePage.setVisible (false); modPage.setVisible (false); masterPage.setVisible (false); fxPage.setVisible (false); padPage.setVisible (false); voices.setVisible (false); oscil.setVisible (false); subPage.setVisible (true); subPage.toFront (false); };
+                  subTab.onClick = [this] { if (envPage.isVisible() && refresh) refresh(); envPage.setVisible (false); kitPage.setVisible (false); ctrlPage.setVisible (false); shapePage.setVisible (false); resonPage.setVisible (false); morePage.setVisible (false); modPage.setVisible (false); masterPage.setVisible (false); fxPage.setVisible (false); padPage.setVisible (false); voices.setVisible (false); oscil.setVisible (false); subPage.setVisible (true); subPage.toFront (false); };
                   oscilTab.setWantsKeyboardFocus (false);
                   oscilTab.setMouseClickGrabsKeyboardFocus (false);
                   addAndMakeVisible (oscilTab);
-                  globalTab.onClick = [this] { kitPage.setVisible (false); ctrlPage.setVisible (false); shapePage.setVisible (false); resonPage.setVisible (false); morePage.setVisible (false); modPage.setVisible (false); masterPage.setVisible (false); fxPage.setVisible (false); padPage.setVisible (false); subPage.setVisible (false); voices.setVisible (false); oscil.setVisible (false); };
-                  voiceTab.onClick  = [this] { kitPage.setVisible (false); ctrlPage.setVisible (false); shapePage.setVisible (false); resonPage.setVisible (false); morePage.setVisible (false); modPage.setVisible (false); masterPage.setVisible (false); fxPage.setVisible (false); padPage.setVisible (false); subPage.setVisible (false); oscil.setVisible (false); voices.setVisible (true); voices.toFront (false); };
-                  oscilTab.onClick  = [this] { kitPage.setVisible (false); ctrlPage.setVisible (false); shapePage.setVisible (false); resonPage.setVisible (false); morePage.setVisible (false); modPage.setVisible (false); masterPage.setVisible (false); fxPage.setVisible (false); padPage.setVisible (false); subPage.setVisible (false); voices.setVisible (false); oscil.setVisible (true); oscil.toFront (false); };
+                  globalTab.onClick = [this] { if (envPage.isVisible() && refresh) refresh(); envPage.setVisible (false); kitPage.setVisible (false); ctrlPage.setVisible (false); shapePage.setVisible (false); resonPage.setVisible (false); morePage.setVisible (false); modPage.setVisible (false); masterPage.setVisible (false); fxPage.setVisible (false); padPage.setVisible (false); subPage.setVisible (false); voices.setVisible (false); oscil.setVisible (false); };
+                  voiceTab.onClick  = [this] { if (envPage.isVisible() && refresh) refresh(); envPage.setVisible (false); kitPage.setVisible (false); ctrlPage.setVisible (false); shapePage.setVisible (false); resonPage.setVisible (false); morePage.setVisible (false); modPage.setVisible (false); masterPage.setVisible (false); fxPage.setVisible (false); padPage.setVisible (false); subPage.setVisible (false); oscil.setVisible (false); voices.setVisible (true); voices.toFront (false); };
+                  oscilTab.onClick  = [this] { if (envPage.isVisible() && refresh) refresh(); envPage.setVisible (false); kitPage.setVisible (false); ctrlPage.setVisible (false); shapePage.setVisible (false); resonPage.setVisible (false); morePage.setVisible (false); modPage.setVisible (false); masterPage.setVisible (false); fxPage.setVisible (false); padPage.setVisible (false); subPage.setVisible (false); voices.setVisible (false); oscil.setVisible (true); oscil.toFront (false); };
                   const char* titles[] = { "AMPLITUDE", "FREQUENCY  (and Part)", "FILTER" };
                   for (int i = 0; i < 3; ++i)
                   {
@@ -2862,7 +3032,7 @@ jobs:
                   status.setColour (juce::Label::textColourId, juce::Colour (0xff1fd18a));
                   setSize (980, 580);
 
-                  status.setText ("ZYNNM XT J20", juce::dontSendNotification);
+                  status.setText ("ZYNNM XT J21", juce::dontSendNotification);
                   setSize (980, 580);
               }
 
@@ -2881,6 +3051,7 @@ jobs:
                   shapePage.load (saved);
                   resonPage.load (saved);
                   ctrlPage.load (saved);
+                  envPage.load (saved);
                   for (size_t i = 0; i < knobs.size(); ++i)   // used by layers 2 to 16
                   {
                       int v = -100000;
@@ -2910,10 +3081,12 @@ jobs:
 
               void showOnly (juce::Component& page)
               {
+                  if (envPage.isVisible() && refresh) refresh();
                   for (auto* p : { (juce::Component*) &voices, (juce::Component*) &oscil, (juce::Component*) &subPage, (juce::Component*) &padPage,
                                    (juce::Component*) &fxPage, (juce::Component*) &masterPage, (juce::Component*) &modPage,
                                    (juce::Component*) &morePage, (juce::Component*) &shapePage, (juce::Component*) &resonPage,
-                               (juce::Component*) &kitPage, (juce::Component*) &ctrlPage })
+                               (juce::Component*) &kitPage, (juce::Component*) &ctrlPage,
+                               (juce::Component*) &envPage })
                       p->setVisible (false);
                   page.setVisible (true);
                   page.toFront (false);
@@ -2925,6 +3098,7 @@ jobs:
                   kitPage.setCurrent (current);
                   kitPage.load (all);
               }
+              std::function<void()> refresh;
               void showKnob (size_t i, int v) { knobs[i]->show (v); }   // follow FL automation
 
               void resized() override
@@ -2965,10 +3139,11 @@ jobs:
                   status.setVisible (false);
                   kitPage.setBounds (voices.getBounds());
                   ctrlPage.setBounds (voices.getBounds());
+                  envPage.setBounds (voices.getBounds());
                   {
                       juce::Button* tabs[] = { &globalTab, &voiceTab, &oscilTab, &subTab, &padTab, &fxTab, &masterTab,
-                                               &modTab, &moreTab, &resonTab, &kitTab, &ctrlTab };
-                      for (int i = 0; i < 12; ++i) tabs[i]->setBounds (4 + i * 81, 8, 78, 24);
+                                               &modTab, &moreTab, &resonTab, &kitTab, &ctrlTab, &envTab };
+                      for (int i = 0; i < 13; ++i) tabs[i]->setBounds (4 + i * 75, 8, 72, 24);
                   }
                   status.setBounds (772, 0, getWidth() - 780, status.getBottom());
               }
@@ -2998,6 +3173,8 @@ jobs:
               ResonPage resonPage { engine };
               KitPage kitPage { engine };
               CtrlPage ctrlPage { engine };
+              EnvPage envPage { engine };
+              juce::TextButton envTab { "ENV" };
               juce::TextButton kitTab { "KIT" }, ctrlTab { "CTRL" };
               juce::TextButton resonTab { "RESON" };
               juce::TextButton moreTab { "MORE" };
@@ -3059,7 +3236,7 @@ jobs:
                   midi    = reinterpret_cast<decltype (midi)>    (dll->getFunction ("zyn_midi"));
                   wave = reinterpret_cast<decltype (wave)> (dll->getFunction ("zyn_wave"));
                   ok = wave && logInit && create && destroy && render && set && midi;
-                  if (ok) logInit (juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("zynnm-j20b-log.txt").getFullPathName().toRawUTF8());
+                  if (ok) logInit (juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("zynnm-j21-log.txt").getFullPathName().toRawUTF8());
               }
           };
 
@@ -3230,6 +3407,7 @@ jobs:
                           [this] (const char* path, int v) { plugin.fromScreen (path, v); });
                   addAndMakeVisible (*plugin.screen);
                   plugin.screen->setWaveSource ([this] (int s, float* o) { return plugin.wave (s, o); });
+                  plugin.screen->refresh = [this] { plugin.reload = true; };
               }
               void restoreScreen()
               {
@@ -3245,6 +3423,8 @@ jobs:
                       if (s.first.substring (10).getIntValue() != plugin.kit) continue;
                       view["/part0/kit0/" + s.first.substring (10).fromFirstOccurrenceOf ("/", false, false)] = s.second;
                   }
+                  if (plugin.kit == 0)
+                      for (size_t i = 0; i < plugin.params.size(); ++i) view[specs[i].path] = plugin.params[i]->get();
                   plugin.screen->restore (view);
                   plugin.screen->showKit ([this] (int r) { plugin.kit = r; plugin.rebuild = true; }, plugin.kit, copy);
               }
@@ -3297,5 +3477,5 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: zynnm-xt-j20b-vst3
+          name: zynnm-xt-j21-vst3
           path: out/

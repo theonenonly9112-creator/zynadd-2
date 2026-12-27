@@ -445,7 +445,7 @@ jobs:
           mkdir -p plugin out
           cd plugin
           cat > Plugin.cpp <<'PL_EOF'
-          // J17 VST3: the standalone screens inside the plugin. Sound engine = ZynEngine.dll.
+          // J18 VST3: the standalone screens inside the plugin. Sound engine = ZynEngine.dll.
           #include <JuceHeader.h>
           #include <map>
           #include <cstring>
@@ -1556,6 +1556,11 @@ jobs:
                       send ("preset", preset[cur]);
                       show();
                   };
+                  for (int b = 1; b <= 8; ++b) bandBox.addItem ("EQ band " + juce::String (b), b);
+                  bandBox.setSelectedId (1, juce::dontSendNotification);
+                  bandBox.setWantsKeyboardFocus (false);
+                  bandBox.onChange = [this] { show(); };
+                  addChildComponent (bandBox);
                   for (int k = 0; k < maxPar; ++k)
                   {
                       auto& s = knob[k];
@@ -1613,6 +1618,7 @@ jobs:
                   for (int s = 0; s < slots; ++s) slotButton[s].setBounds (8 + s * 88, 8, 84, 42);
                   typeBox.setBounds (12, 62, 180, 24);
                   presetBox.setBounds (206, 62, 180, 24);
+                  bandBox.setBounds (206, 62, 180, 24);
                   filterButton.setBounds (838, 62, 130, 24);
                   filterPage.setBounds (getLocalBounds());
                   for (int k = 0; k < maxPar; ++k)
@@ -1627,6 +1633,22 @@ jobs:
               static juce::String root (int s)
               {
                   return s < 3 ? "/part0/partefx" + juce::String (s) + "/" : "/insefx" + juce::String (s - 3) + "/";
+              }
+
+              static juce::String presetName (int t, int i)
+              {
+                  static const char* names[9] = {
+                      "",
+                      "Cathedral 1,Cathedral 2,Cathedral 3,Hall 1,Hall 2,Room 1,Room 2,Basement,Tunnel,Echoed 1,Echoed 2,Very Long 1,Very Long 2",
+                      "Echo 1,Echo 2,Echo 3,Simple Echo,Canyon,Panning Echo 1,Panning Echo 2,Panning Echo 3,Feedback Echo",
+                      "Chorus 1,Chorus 2,Chorus 3,Celeste 1,Celeste 2,Flange 1,Flange 2,Flange 3,Flange 4,Flange 5",
+                      "Phaser 1,Phaser 2,Phaser 3,Phaser 4,Phaser 5,Phaser 6,APhaser 1,APhaser 2,APhaser 3,APhaser 4,APhaser 5,APhaser 6",
+                      "Alienwah 1,Alienwah 2,Alienwah 3,Alienwah 4",
+                      "Overdrive 1,Overdrive 2,A. Exciter 1,A. Exciter 2,Guitar Amp,Quantisize",
+                      "",
+                      "WahWah,AutoWah,Sweep,VocalMorph1,VocalMorph2" };
+                  const auto l = juce::StringArray::fromTokens (names[juce::jlimit (0, 8, t)], ",", "");
+                  return i < l.size() ? l[i] : "Preset " + juce::String (i + 1);
               }
 
               static juce::StringArray presetsOf (int t)
@@ -1664,7 +1686,7 @@ jobs:
               {
                   const int t = type[s];
                   for (int p = 0; p < 64; ++p) val[s][p] = 64;
-                  if (t == 7) { val[s][0] = 64; val[s][10] = val[s][15] = val[s][20] = 0; return; }
+                  if (t == 7) { val[s][0] = 64; for (int b = 0; b < 8; ++b) val[s][10 + 5 * b] = val[s][14 + 5 * b] = 0; return; }
                   const auto rows = presetsOf (t);
                   if (rows.isEmpty()) return;
                   const auto v = juce::StringArray::fromTokens (rows[juce::jlimit (0, rows.size() - 1, preset[s])], ",", "");
@@ -1694,10 +1716,16 @@ jobs:
                   typeBox.setSelectedId (type[cur] + 1, juce::dontSendNotification);
                   presetBox.clear (juce::dontSendNotification);
                   const auto rows = presetsOf (type[cur]);
-                  for (int i = 0; i < rows.size(); ++i) presetBox.addItem ("Preset " + juce::String (i + 1), i + 1);
+                  for (int i = 0; i < rows.size(); ++i) presetBox.addItem (presetName (type[cur], i), i + 1);
                   presetBox.setSelectedId (preset[cur] + 1, juce::dontSendNotification);
                   presetBox.setVisible (! rows.isEmpty());
-                  const auto list = knobsOf (type[cur]);
+                  const int b = 10 + 5 * juce::jmax (0, bandBox.getSelectedId() - 1);
+                  bandBox.setVisible (type[cur] == 7);
+                  auto list = knobsOf (type[cur]);
+                  if (type[cur] == 7)
+                      list = juce::StringArray::fromTokens ("0:Gain," + juce::String (b) + ":Type:9," + juce::String (b + 1) + ":Freq,"
+                                                            + juce::String (b + 2) + ":Band gain," + juce::String (b + 3) + ":Q,"
+                                                            + juce::String (b + 4) + ":Stages:4", ",", "");
                   for (int k = 0; k < maxPar; ++k)
                   {
                       const bool used = k < list.size();
@@ -1717,7 +1745,7 @@ jobs:
               juce::TextButton filterButton { "FILTER >" };
               FilterPage filterPage { engine };
               juce::TextButton slotButton[slots];
-              juce::ComboBox typeBox, presetBox;
+              juce::ComboBox typeBox, presetBox, bandBox;
               juce::Slider knob[maxPar];
               juce::Label name[maxPar];
           };
@@ -2252,108 +2280,215 @@ jobs:
               juce::Label name[num];
           };
 
-          // ADsynth resonance: draw the curve with the mouse.
+          // Resonance editor, following the original window: left drag draws, right drag erases.
           class ResonPage : public juce::Component
           {
-              static constexpr int bars = 64, numK = 3;
+              static constexpr int num = 256, numK = 3, numB = 7;
 
           public:
               ResonPage (std::unique_ptr<ZynEngine>& e) : engine (e)
               {
                   setOpaque (true);
-                  for (int i = 0; i < bars; ++i) point[i] = 64;
-                  static const char* label[numK] = { "Max dB", "Centre", "Octaves" };
+                  for (int t = 0; t < 2; ++t)
+                  {
+                      for (int i = 0; i < num; ++i) point[t][i] = 64;
+                      val[t][0] = 20;  val[t][1] = val[t][2] = 64;
+                      on[t][0] = on[t][1] = false;
+                  }
+                  box.addItemList ({ "ADsynth resonance", "PADsynth resonance" }, 1);
+                  box.setSelectedId (1, juce::dontSendNotification);
+                  box.onChange = [this] { show(); };
+                  box.setWantsKeyboardFocus (false);
+                  addAndMakeVisible (box);
+                  static const char* label[numK] = { "Max. dB", "C.f.", "Octaves" };
                   for (int i = 0; i < numK; ++i)
                   {
-                      val[i] = i == 0 ? 20 : 64;
                       auto& s = slider[i];
                       s.setRange (i == 0 ? 1 : 0, i == 0 ? 90 : 127, 1.0);
                       s.setSliderStyle (juce::Slider::LinearHorizontal);
                       s.setTextBoxStyle (juce::Slider::TextBoxRight, true, 36, 20);
                       s.setWantsKeyboardFocus (false);
-                      s.onValueChange = [this, i] { val[i] = (int) slider[i].getValue(); send (leaf (i), val[i]); };
+                      s.onValueChange = [this, i] { val[cur()][i] = (int) slider[i].getValue(); send (leaf (i), val[cur()][i]); repaint(); };
                       name[i].setText (label[i], juce::dontSendNotification);
                       addAndMakeVisible (s);
                       addAndMakeVisible (name[i]);
                   }
-                  sw[0].setButtonText ("Resonance on");
-                  sw[1].setButtonText ("Protect fundamental");
+                  sw[0].setButtonText ("Enable");
+                  sw[1].setButtonText ("P.1st (keep fundamental)");
                   for (int i = 0; i < 2; ++i)
                   {
                       sw[i].setWantsKeyboardFocus (false);
-                      sw[i].onClick = [this, i] { on[i] = sw[i].getToggleState(); send (i == 0 ? "Penabled" : "Pprotectthefundamental", on[i] ? 1 : 0); };
+                      sw[i].onClick = [this, i] { on[cur()][i] = sw[i].getToggleState(); send (i == 0 ? "Penabled" : "Pprotectthefundamental", on[cur()][i] ? 1 : 0); repaint(); };
                       addAndMakeVisible (sw[i]);
+                  }
+                  static const char* bt[numB] = { "Zero", "Smooth", "Interp. curve", "Interp. line", "RND1", "RND2", "RND3" };
+                  for (int i = 0; i < numB; ++i)
+                  {
+                      button[i].setButtonText (bt[i]);
+                      button[i].setWantsKeyboardFocus (false);
+                      button[i].onClick = [this, i] { action (i); };
+                      addAndMakeVisible (button[i]);
                   }
                   show();
               }
 
               void load (const std::map<juce::String, int>& saved)
               {
-                  fetch (saved, juce::String (root()) + "Penabled", on[0]);
-                  fetch (saved, juce::String (root()) + "Pprotectthefundamental", on[1]);
-                  for (int i = 0; i < numK; ++i) fetch (saved, juce::String (root()) + leaf (i), val[i]);
-                  for (int i = 0; i < bars; ++i) fetch (saved, juce::String (root()) + "Prespoints" + juce::String (i * 4), point[i]);
+                  for (int t = 0; t < 2; ++t)
+                  {
+                      const juce::String r (root (t));
+                      fetch (saved, r + "Penabled", on[t][0]);
+                      fetch (saved, r + "Pprotectthefundamental", on[t][1]);
+                      for (int i = 0; i < numK; ++i) fetch (saved, r + leaf (i), val[t][i]);
+                      for (int i = 0; i < num; ++i)  fetch (saved, r + "Prespoints" + juce::String (i), point[t][i]);
+                  }
                   show();
               }
 
               void paint (juce::Graphics& g) override
               {
                   g.fillAll (juce::Colour (0xff101c48));
-                  const auto box = graph();
-                  g.setColour (juce::Colour (0xff070d28));
-                  g.fillRect (box);
-                  g.setColour (juce::Colour (on[0] ? 0xff1fd18a : 0xff55608a));
-                  for (int i = 0; i < bars; ++i)
+                  const auto a = graph().toFloat();
+                  g.setColour (juce::Colours::black);
+                  g.fillRect (a);
+                  const float centre = 10000.0f * std::pow (10.0f, -(1.0f - val[cur()][1] / 127.0f) * 2.0f);
+                  const float octaves = 0.25f + 10.0f * val[cur()][2] / 127.0f;
+                  const float low = centre / std::sqrt (std::pow (2.0f, octaves));
+                  g.setFont (11.0f);
+                  for (float hz : { 50.0f, 100.0f, 200.0f, 500.0f, 1000.0f, 2000.0f, 5000.0f, 10000.0f, 20000.0f })
                   {
-                      const int h = point[i] * box.getHeight() / 127;
-                      g.fillRect (box.getX() + i * box.getWidth() / bars + 1, box.getBottom() - h, box.getWidth() / bars - 2, h);
+                      const float pos = std::log (hz / low) / std::log (2.0f) / octaves;
+                      if (pos < 0.0f || pos > 1.0f) continue;
+                      const float x = a.getX() + a.getWidth() * pos;
+                      g.setColour (juce::Colour (0xff303848));
+                      g.drawVerticalLine ((int) x, a.getY(), a.getBottom());
+                      g.setColour (juce::Colours::grey);
+                      g.drawText (hz < 1000.0f ? juce::String ((int) hz) : juce::String ((int) hz / 1000) + "k",
+                                  (int) x + 2, (int) a.getBottom() - 13, 34, 12, juce::Justification::left);
                   }
+                  for (int i = 1; i < 8; ++i)
+                  {
+                      g.setColour (juce::Colour (i == 4 ? 0xff607090 : 0xff242c3c));
+                      g.drawHorizontalLine ((int) (a.getY() + a.getHeight() * i / 8.0f), a.getX(), a.getRight());
+                  }
+                  juce::Path p;
+                  for (int i = 0; i < num; ++i)
+                  {
+                      const float x = a.getX() + a.getWidth() * i / (num - 1);
+                      const float y = a.getBottom() - a.getHeight() * point[cur()][i] / 127.0f;
+                      if (i == 0) p.startNewSubPath (x, y); else p.lineTo (x, y);
+                  }
+                  g.setColour (on[cur()][0] ? juce::Colours::red : juce::Colours::grey);
+                  g.strokePath (p, juce::PathStrokeType (2.0f));
               }
 
-              void mouseDown (const juce::MouseEvent& e) override { draw (e); }
+              void mouseDown (const juce::MouseEvent& e) override { last = -1; draw (e); }
               void mouseDrag (const juce::MouseEvent& e) override { draw (e); }
 
               void resized() override
               {
-                  sw[0].setBounds (12, 8, 140, 24);
-                  sw[1].setBounds (160, 8, 180, 24);
+                  box.setBounds (12, 6, 200, 24);
+                  sw[0].setBounds (224, 6, 90, 24);
+                  sw[1].setBounds (320, 6, 200, 24);
                   for (int i = 0; i < numK; ++i)
                   {
-                      name[i].setBounds (350 + i * 208, 8, 60, 24);
-                      slider[i].setBounds (408 + i * 208, 8, 146, 24);
+                      name[i].setBounds (12 + i * 250, 34, 56, 24);
+                      slider[i].setBounds (68 + i * 250, 34, 186, 24);
                   }
+                  for (int i = 0; i < numB; ++i) button[i].setBounds (12 + i * 110, getHeight() - 30, 102, 24);
               }
 
           private:
-              static const char* root() { return "/part0/kit0/adpars/GlobalPar/Reson/"; }
+              static const char* root (int t) { return t == 0 ? "/part0/kit0/adpars/GlobalPar/Reson/" : "/part0/kit0/padpars/resonance/"; }
               static const char* leaf (int i) { return i == 0 ? "PmaxdB" : i == 1 ? "Pcenterfreq" : "Poctavesfreq"; }
-              juce::Rectangle<int> graph() const { return { 12, 42, bars * 14, getHeight() - 54 }; }
+              int cur() const { return box.getSelectedId() == 2 ? 1 : 0; }
+              juce::Rectangle<int> graph() const { return { 12, 62, 956, getHeight() - 98 }; }
+
               void send (const juce::String& what, int value)
               {
-                  if (engine) engine->setParam ((juce::String (root()) + what).toRawUTF8(), value);
+                  if (engine) engine->setParam ((juce::String (root (cur())) + what).toRawUTF8(), value);
+              }
+              void set (int i, int v)
+              {
+                  point[cur()][i] = juce::jlimit (0, 127, v);
+                  send ("Prespoints" + juce::String (i), point[cur()][i]);
               }
               void draw (const juce::MouseEvent& e)
               {
-                  const auto box = graph();
-                  if (! box.expanded (4).contains (e.x, e.y)) return;
-                  const int i = juce::jlimit (0, bars - 1, (e.x - box.getX()) * bars / box.getWidth());
-                  point[i] = juce::jlimit (0, 127, (box.getBottom() - e.y) * 127 / box.getHeight());
-                  for (int k = 0; k < 4; ++k) send ("Prespoints" + juce::String (i * 4 + k), point[i]);
+                  const auto a = graph();
+                  if (! a.expanded (6).contains (e.x, e.y)) { last = -1; return; }
+                  const int i = juce::jlimit (0, num - 1, (e.x - a.getX()) * num / a.getWidth());
+                  const int v = e.mods.isRightButtonDown() ? 64 : (a.getBottom() - e.y) * 127 / juce::jmax (1, a.getHeight());
+                  if (last < 0) set (i, v);
+                  else
+                  {
+                      const int steps = std::abs (i - last);
+                      for (int k = 0; k <= steps; ++k)   // fill the gap a fast drag leaves
+                          set (last + (i >= last ? k : -k), steps == 0 ? v : lastValue + (v - lastValue) * k / steps);
+                  }
+                  last = i;
+                  lastValue = v;
+                  repaint();
+              }
+              void action (int what)   // the same sums as the engine's own buttons
+              {
+                  int p[num];
+                  std::copy (point[cur()], point[cur()] + num, p);
+                  auto& rnd = juce::Random::getSystemRandom();
+                  if (what == 0)
+                      for (int& x : p) x = 64;
+                  if (what == 2 || what == 3)
+                  {
+                      int x1 = 0, y1 = p[0];
+                      for (int i = 1; i < num; ++i)
+                          if (p[i] != 64 || i + 1 == num)
+                          {
+                              const int y2 = p[i];
+                              for (int k = 0; k < i - x1; ++k)
+                              {
+                                  float x = (float) k / (i - x1);
+                                  if (what == 2) x = (1.0f - std::cos (x * juce::MathConstants<float>::pi)) * 0.5f;
+                                  p[x1 + k] = (int) (y1 * (1.0f - x) + y2 * x);
+                              }
+                              x1 = i;
+                              y1 = y2;
+                          }
+                  }
+                  if (what >= 4)
+                  {
+                      const float chance = what == 4 ? 0.1f : what == 5 ? 0.3f : 1.0f;
+                      int r = rnd.nextInt (127);
+                      for (int& x : p)
+                      {
+                          x = r;
+                          if (rnd.nextFloat() < chance) r = rnd.nextInt (127);
+                      }
+                  }
+                  if (what == 1 || what >= 4)
+                  {
+                      float old = (float) p[0];
+                      for (int i = 0; i < num; ++i) { old = old * 0.4f + p[i] * 0.6f; p[i] = (int) old; }
+                      old = (float) p[num - 1];
+                      for (int i = num - 1; i > 0; --i) { old = old * 0.4f + p[i] * 0.6f; p[i] = juce::jmin (127, (int) old + 1); }
+                  }
+                  for (int i = 0; i < num; ++i) set (i, p[i]);
                   repaint();
               }
               void show()
               {
-                  for (int i = 0; i < numK; ++i) slider[i].setValue (val[i], juce::dontSendNotification);
-                  for (int i = 0; i < 2; ++i) sw[i].setToggleState (on[i], juce::dontSendNotification);
+                  for (int i = 0; i < numK; ++i) slider[i].setValue (val[cur()][i], juce::dontSendNotification);
+                  for (int i = 0; i < 2; ++i) sw[i].setToggleState (on[cur()][i], juce::dontSendNotification);
                   repaint();
               }
 
               std::unique_ptr<ZynEngine>& engine;
-              int val[numK] = {}, point[bars] = {};
-              bool on[2] = {};
+              int val[2][numK] = {}, point[2][num] = {}, last = -1, lastValue = 64;
+              bool on[2][2] = {};
+              juce::ComboBox box;
               juce::Slider slider[numK];
               juce::Label name[numK];
               juce::ToggleButton sw[2];
+              juce::TextButton button[numB];
           };
 
           class ZynScreen : public juce::Component
@@ -2508,7 +2643,7 @@ jobs:
                   status.setColour (juce::Label::textColourId, juce::Colour (0xff1fd18a));
                   setSize (980, 580);
 
-                  status.setText ("ZYNNM XT J17", juce::dontSendNotification);
+                  status.setText ("ZYNNM XT J18", juce::dontSendNotification);
                   setSize (980, 580);
               }
 
@@ -2692,7 +2827,7 @@ jobs:
                   midi    = reinterpret_cast<decltype (midi)>    (dll->getFunction ("zyn_midi"));
                   wave = reinterpret_cast<decltype (wave)> (dll->getFunction ("zyn_wave"));
                   ok = wave && logInit && create && destroy && render && set && midi;
-                  if (ok) logInit (juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("zynnm-j17-log.txt").getFullPathName().toRawUTF8());
+                  if (ok) logInit (juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("zynnm-j18-log.txt").getFullPathName().toRawUTF8());
               }
           };
 
@@ -2901,5 +3036,5 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: zynnm-xt-j17-vst3
+          name: zynnm-xt-j18-vst3
           path: out/

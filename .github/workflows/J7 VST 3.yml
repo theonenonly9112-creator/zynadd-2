@@ -142,10 +142,6 @@ jobs:
 
               // Change one engine setting, e.g. "/part0/Pvolume". Safe to call from the screen.
               void setParam (const char* path, int value);
-              // Presets. These run on the engine's own worker thread and wait for it.
-              bool get  (const char* path, int& value);
-              bool load (const char* file);   // .xiz (instrument) or .xmz (everything)
-              bool save (const char* file);   // .xmz
               // Send one raw MIDI message (status byte + data bytes).
               void midi (const unsigned char* data, int numBytes);
 
@@ -176,10 +172,6 @@ jobs:
           #include <map>
           #include <mutex>
           #include <string>
-          #include <atomic>
-          #include <cmath>
-          #include <cstdarg>
-          #include <functional>
           #include <ctime>
           #include <thread>
           #include <utility>
@@ -218,8 +210,6 @@ jobs:
               unsigned                  sampleRate = 44100;
               std::mutex                 queueLock;
               std::map<std::string, int> queue;   // only the newest value of each setting is kept
-              std::function<void()> job;
-              std::atomic<bool> jobDone { true };
 
               // The middleware may replace the Master (for example when a file is loaded).
               static void masterChanged (void* self, zyn::Master* m)
@@ -260,20 +250,17 @@ jobs:
                           std::lock_guard<std::mutex> lock (impl->queueLock);
                           changes.swap (impl->queue);
                       }
-                      if (! impl->jobDone)
-                      {
-                          try { impl->job(); } catch (...) { zynLog ("preset job failed"); }
-                          impl->jobDone = true;
-                      }
                       for (int pass = 0; pass < 4; ++pass)   // order: effect type, settings, effect knobs, rebuilds
                       for (const auto& c : changes)
                           if (pass != (c.first.find ("/prepare") != std::string::npos ? 3 : c.first.find ("/parameter") != std::string::npos ? 2
                                        : c.first.find ("/efftype") != std::string::npos ? 0 : 1)) continue;
                           else if (c.first.find ("Ppadenabled") != std::string::npos && c.second) { padMade = true; impl->middleware->transmitMsg (c.first.c_str(), "T"); }
-                          else if (! padMade && impl->middleware->spawnMaster()->part[0]->kit[0].padpars == nullptr && c.first.find ("/padpars/") != std::string::npos) continue;   // PADsynth not created yet
+                          else if (! padMade && c.first.find ("/padpars/") != std::string::npos) continue;   // PADsynth not created yet
                           else
                           if (c.first.find ("/prepare") != std::string::npos)   // rebuild the waveform
                               impl->middleware->transmitMsg (c.first.c_str(), "");
+                          else if (c.first.find ("PFMEnabled") != std::string::npos)   // a list, not an on/off switch
+                              impl->middleware->transmitMsg (c.first.c_str(), "i", c.second);
                           else if (c.first.find ("PStereo") != std::string::npos || c.first.find ("Hrandgrouping") != std::string::npos
                 || c.first.find ("Enabled") != std::string::npos || c.first.find ("subenabled") != std::string::npos
                           || c.first.find ("adenabled") != std::string::npos || c.first.find ("Pstereo") != std::string::npos || c.first.find ("Presonance") != std::string::npos)
@@ -307,79 +294,6 @@ jobs:
           {
               std::lock_guard<std::mutex> lock (impl->queueLock);
               impl->queue[path] = value;
-          }
-          namespace
-          {
-          struct Catch : public rtosc::RtData   // collects the answer to one question
-          {
-              char type = 0;
-              int i = 0;
-              float f = 0;
-              void reply (const char*, const char* args, ...) override
-              {
-                  va_list va;
-                  va_start (va, args);
-                  type = args[0];
-                  if (type == 'i' || type == 'c') i = va_arg (va, int);
-                  if (type == 'f') f = (float) va_arg (va, double);
-                  va_end (va);
-              }
-              void reply (const char* msg) override
-              {
-                  type = rtosc_type (msg, 0);
-                  if (type == 'i' || type == 'c') i = rtosc_argument (msg, 0).i;
-                  if (type == 'f') f = rtosc_argument (msg, 0).f;
-              }
-          };
-          }
-
-          static void runJob (std::atomic<bool>& done, std::function<void()>& slot, std::function<void()> work)
-          {
-              slot = std::move (work);
-              done = false;
-              while (! done) std::this_thread::sleep_for (std::chrono::milliseconds (2));
-          }
-
-          bool ZynEngine::get (const char* path, int& value)
-          {
-              bool ok = false;
-              runJob (impl->jobDone, impl->job, [&]
-              {
-                  char msg[1024], loc[1024] = {};
-                  if (rtosc_message (msg, sizeof (msg), path, "") == 0) return;
-                  Catch d;
-                  d.loc = loc;
-                  d.loc_size = sizeof (loc);
-                  d.obj = impl->middleware->spawnMaster();
-                  zyn::Master::ports.dispatch (msg, d, true);
-                  if (d.type == 'i' || d.type == 'c') value = d.i;
-                  else if (d.type == 'T') value = 1;
-                  else if (d.type == 'F') value = 0;
-                  else if (d.type == 'f') value = (int) std::lround (std::string (path).find ("Lfo/Pfreq") != std::string::npos ? d.f * 127.0f : d.f);
-                  else return;
-                  ok = true;
-              });
-              return ok;
-          }
-
-          bool ZynEngine::load (const char* file)
-          {
-              const std::string name (file);
-              const bool instrument = name.size() > 4 && (name.substr (name.size() - 4) == ".xiz" || name.substr (name.size() - 4) == ".XIZ");
-              runJob (impl->jobDone, impl->job, [&]
-              {
-                  if (instrument) impl->middleware->transmitMsg ("/load_xiz", "is", 0, name.c_str());
-                  else            impl->middleware->transmitMsg ("/load_xmz", "s", name.c_str());
-              });
-              std::this_thread::sleep_for (std::chrono::milliseconds (400));   // the audio side swaps it in
-              return true;
-          }
-
-          bool ZynEngine::save (const char* file)
-          {
-              bool ok = false;
-              runJob (impl->jobDone, impl->job, [&] { ok = impl->middleware->spawnMaster()->saveXML (file) >= 0; });
-              return ok;
           }
           void ZynEngine::render (float* left, float* right, int numSamples)
           {
@@ -459,9 +373,6 @@ jobs:
           API void zyn_render (void* e, float* l, float* r, int n)   { static_cast<ZynEngine*> (e)->render (l, r, n); }
           API void zyn_set (void* e, const char* path, int v)        { static_cast<ZynEngine*> (e)->setParam (path, v); }
           API void zyn_midi (void* e, const unsigned char* d, int n) { static_cast<ZynEngine*> (e)->midi (d, n); }
-          API int zyn_get (void* e, const char* p, int* v) { return static_cast<ZynEngine*> (e)->get (p, *v) ? 1 : 0; }
-          API int zyn_load (void* e, const char* f)        { return static_cast<ZynEngine*> (e)->load (f) ? 1 : 0; }
-          API int zyn_save (void* e, const char* f)        { return static_cast<ZynEngine*> (e)->save (f) ? 1 : 0; }
           API_EOF
           cat > CMakeLists.txt <<'CM_EOF'
           cmake_minimum_required(VERSION 3.15)
@@ -501,10 +412,9 @@ jobs:
           mkdir -p plugin out
           cd plugin
           cat > Plugin.cpp <<'PL_EOF'
-          // J14 VST3: the standalone screens inside the plugin. Sound engine = ZynEngine.dll.
+          // J15 VST3: the standalone screens inside the plugin. Sound engine = ZynEngine.dll.
           #include <JuceHeader.h>
           #include <map>
-          #include <set>
           #include <cstring>
 
           // What the screens talk to (the real engine is in the DLL).
@@ -515,12 +425,10 @@ jobs:
           };
           static inline void zynLog (const char*) {}
 
-          static std::set<juce::String>* probe = nullptr;
           // Read one saved setting; leaves the value alone if it was never saved.
           template <typename T>
           static void fetch (const std::map<juce::String, int>& saved, const juce::String& path, T& value)
           {
-              if (probe != nullptr) probe->insert (path);
               const auto it = saved.find (path);
               if (it != saved.end()) value = static_cast<T> (it->second);
           }
@@ -1838,6 +1746,150 @@ jobs:
               juce::Label name[num];
           };
 
+          // Voice filter, LFOs, frequency envelope and modulator, for each of the 8 voices.
+          class ModPage : public juce::Component
+          {
+              struct G { const char* name; const char* enable; int row, x; };
+              struct K { int group; const char* name; const char* path; int def, lo, hi; };
+              static constexpr int numG = 8, numK = 27;
+
+              static const G* groups()
+              {
+                  static const G g[numG] = {
+                      {"Amp LFO","PAmpLfoEnabled",0,0}, {"Freq LFO","PFreqLfoEnabled",0,330}, {"Filter LFO","PFilterLfoEnabled",0,660},
+                      {"Freq env","PFreqEnvelopeEnabled",1,0}, {"Voice filter","PFilterEnabled",2,0}, {"Filter env","PFilterEnvelopeEnabled",2,400},
+                      {"Modulator",nullptr,3,0}, {"Mod env","PFMAmpEnvelopeEnabled",3,590} };
+                  return g;
+              }
+              static const K* knobs()
+              {
+                  static const K k[numK] = {
+                      {0,"Speed","AmpLfo/Pfreq",90,0,127}, {0,"Depth","AmpLfo/Pintensity",32,0,127}, {0,"Delay","AmpLfo/Pdelay",30,0,127},
+                      {1,"Speed","FreqLfo/Pfreq",50,0,127}, {1,"Depth","FreqLfo/Pintensity",40,0,127}, {1,"Delay","FreqLfo/Pdelay",0,0,127},
+                      {2,"Speed","FilterLfo/Pfreq",50,0,127}, {2,"Depth","FilterLfo/Pintensity",20,0,127}, {2,"Delay","FilterLfo/Pdelay",0,0,127},
+                      {3,"A.Value","FreqEnvelope/PA_val",30,0,127}, {3,"Attack","FreqEnvelope/PA_dt",40,0,127},
+                      {3,"Release","FreqEnvelope/PR_dt",60,0,127}, {3,"R.Value","FreqEnvelope/PR_val",64,0,127},
+                      {4,"Cutoff","VoiceFilter/Pfreq",50,0,127}, {4,"Reson.","VoiceFilter/Pq",60,0,127},
+                      {5,"Attack","FilterEnvelope/PA_dt",70,0,127}, {5,"Decay","FilterEnvelope/PD_dt",70,0,127}, {5,"Release","FilterEnvelope/PR_dt",10,0,127},
+                      {6,"Amount","PFMVolume",90,0,127}, {6,"Vel.Sns","PFMVelocityScaleFunction",64,0,127}, {6,"Octave","FMoctave",0,-8,7},
+                      {6,"Coarse","FMcoarsedetune",0,-64,63}, {6,"Detune","PFMDetune",8192,0,16383},
+                      {7,"Attack","FMAmpEnvelope/PA_dt",80,0,127}, {7,"Decay","FMAmpEnvelope/PD_dt",90,0,127},
+                      {7,"Sustain","FMAmpEnvelope/PS_val",127,0,127}, {7,"Release","FMAmpEnvelope/PR_dt",100,0,127} };
+                  return k;
+              }
+
+          public:
+              ModPage (std::unique_ptr<ZynEngine>& e) : engine (e)
+              {
+                  setOpaque (true);
+                  for (int v = 0; v < 8; ++v)
+                  {
+                      voice.addItem ("Voice " + juce::String (v + 1), v + 1);
+                      for (int i = 0; i < numK; ++i) val[v][i] = knobs()[i].def;
+                  }
+                  voice.setSelectedId (1, juce::dontSendNotification);
+                  voice.onChange = [this] { show(); };
+                  type.addItemList ({ "Off", "Morph", "Ring", "Phase", "Frequency", "Pulse width" }, 1);
+                  type.onChange = [this] { fm[current()] = type.getSelectedId() - 1; send ("PFMEnabled", fm[current()]); };
+                  for (auto* c : { &voice, &type })
+                  {
+                      c->setWantsKeyboardFocus (false);
+                      c->setMouseClickGrabsKeyboardFocus (false);
+                      addAndMakeVisible (c);
+                  }
+                  for (int i = 0; i < numG; ++i)
+                  {
+                      const char* leaf = groups()[i].enable;
+                      if (leaf == nullptr) continue;
+                      sw[i].setButtonText (groups()[i].name);
+                      sw[i].setWantsKeyboardFocus (false);
+                      sw[i].setMouseClickGrabsKeyboardFocus (false);
+                      sw[i].onClick = [this, i, leaf] { on[current()][i] = sw[i].getToggleState(); send (leaf, on[current()][i] ? 1 : 0); };
+                      addAndMakeVisible (sw[i]);
+                  }
+                  for (int i = 0; i < numK; ++i)
+                  {
+                      const K& k = knobs()[i];
+                      auto& s = knob[i];
+                      s.setSliderStyle (juce::Slider::RotaryHorizontalVerticalDrag);
+                      s.setTextBoxStyle (juce::Slider::TextBoxBelow, true, 46, 14);
+                      s.setRange (k.lo, k.hi, 1.0);
+                      s.setDoubleClickReturnValue (true, k.def);
+                      s.setWantsKeyboardFocus (false);
+                      s.setMouseClickGrabsKeyboardFocus (false);
+                      const char* leaf = k.path;
+                      s.onValueChange = [this, i, leaf] { val[current()][i] = (int) knob[i].getValue(); send (leaf, val[current()][i]); };
+                      name[i].setText (k.name, juce::dontSendNotification);
+                      name[i].setJustificationType (juce::Justification::centred);
+                      name[i].setFont (juce::Font (12.0f));
+                      addAndMakeVisible (s);
+                      addAndMakeVisible (name[i]);
+                  }
+                  show();
+              }
+
+              void load (const std::map<juce::String, int>& saved)
+              {
+                  for (int v = 0; v < 8; ++v)
+                  {
+                      const auto root = "/part0/kit0/adpars/VoicePar" + juce::String (v) + "/";
+                      fetch (saved, root + "PFMEnabled", fm[v]);
+                      for (int i = 0; i < numG; ++i)
+                          if (groups()[i].enable != nullptr) fetch (saved, root + groups()[i].enable, on[v][i]);
+                      for (int i = 0; i < numK; ++i) fetch (saved, root + knobs()[i].path, val[v][i]);
+                  }
+                  show();
+              }
+
+              void paint (juce::Graphics& g) override
+              {
+                  g.fillAll (juce::Colour (0xff101c48));
+                  g.setColour (juce::Colours::white);
+                  g.setFont (13.0f);
+                  g.drawText ("Turn a voice on in the VOICES tab first. Tick a group to use it.", 150, 6, 500, 24, juce::Justification::left);
+                  g.drawText ("Modulator type", 8, 280, 120, 16, juce::Justification::left);
+              }
+
+              void resized() override
+              {
+                  voice.setBounds (8, 6, 130, 24);
+                  type.setBounds (8, 298, 110, 24);
+                  int used[numG] = {};
+                  for (int i = 0; i < numG; ++i)
+                      sw[i].setBounds (8 + groups()[i].x, 38 + groups()[i].row * 88 + 22, 112, 24);
+                  for (int i = 0; i < numK; ++i)
+                  {
+                      const G& g = groups()[knobs()[i].group];
+                      const int x = 8 + g.x + 120 + used[knobs()[i].group]++ * 66, y = 34 + g.row * 88;
+                      name[i].setBounds (x, y, 64, 14);
+                      knob[i].setBounds (x, y + 14, 64, 72);
+                  }
+              }
+
+          private:
+              int current() const { return juce::jmax (0, voice.getSelectedId() - 1); }
+              void send (const char* leaf, int value)
+              {
+                  const auto path = "/part0/kit0/adpars/VoicePar" + juce::String (current()) + "/" + leaf;
+                  if (engine) engine->setParam (path.toRawUTF8(), value);
+              }
+              void show()
+              {
+                  const int v = current();
+                  type.setSelectedId (fm[v] + 1, juce::dontSendNotification);
+                  for (int i = 0; i < numG; ++i) sw[i].setToggleState (on[v][i], juce::dontSendNotification);
+                  for (int i = 0; i < numK; ++i) knob[i].setValue (val[v][i], juce::dontSendNotification);
+              }
+
+              std::unique_ptr<ZynEngine>& engine;
+              int val[8][numK] = {}, fm[8] = {};
+              bool on[8][numG] = {};
+              juce::ComboBox voice, type;
+              juce::ToggleButton sw[numG];
+              juce::Slider knob[numK];
+              juce::Label name[numK];
+          };
+
           class ZynScreen : public juce::Component
           {
           public:
@@ -1916,11 +1968,23 @@ jobs:
                   addChildComponent (padPage);
                   addChildComponent (fxPage);
                   addChildComponent (masterPage);
+                  addChildComponent (modPage);
+                  modTab.setWantsKeyboardFocus (false);
+                  modTab.setMouseClickGrabsKeyboardFocus (false);
+                  addAndMakeVisible (modTab);
+                  modTab.onClick = [this]
+                  {
+                      for (auto* p : { (juce::Component*) &voices, (juce::Component*) &oscil, (juce::Component*) &subPage,
+                                       (juce::Component*) &padPage, (juce::Component*) &fxPage, (juce::Component*) &masterPage })
+                          p->setVisible (false);
+                      modPage.setVisible (true);
+                      modPage.toFront (false);
+                  };
                   masterTab.setWantsKeyboardFocus (false);
                   masterTab.setMouseClickGrabsKeyboardFocus (false);
                   addAndMakeVisible (masterTab);
                   masterTab.onClick = [this]
-                  {
+                  { modPage.setVisible (false);
                       for (auto* p : { (juce::Component*) &voices, (juce::Component*) &oscil, (juce::Component*) &subPage,
                                        (juce::Component*) &padPage, (juce::Component*) &fxPage })
                           p->setVisible (false);
@@ -1930,21 +1994,21 @@ jobs:
                   fxTab.setWantsKeyboardFocus (false);
                   fxTab.setMouseClickGrabsKeyboardFocus (false);
                   addAndMakeVisible (fxTab);
-                  fxTab.onClick = [this] { masterPage.setVisible (false); voices.setVisible (false); oscil.setVisible (false); subPage.setVisible (false); padPage.setVisible (false); fxPage.setVisible (true); fxPage.toFront (false); };
+                  fxTab.onClick = [this] { modPage.setVisible (false); masterPage.setVisible (false); voices.setVisible (false); oscil.setVisible (false); subPage.setVisible (false); padPage.setVisible (false); fxPage.setVisible (true); fxPage.toFront (false); };
                   padTab.setWantsKeyboardFocus (false);
                   padTab.setMouseClickGrabsKeyboardFocus (false);
                   addAndMakeVisible (padTab);
-                  padTab.onClick = [this] { masterPage.setVisible (false); fxPage.setVisible (false); voices.setVisible (false); oscil.setVisible (false); subPage.setVisible (false); padPage.setVisible (true); padPage.toFront (false); };
+                  padTab.onClick = [this] { modPage.setVisible (false); masterPage.setVisible (false); fxPage.setVisible (false); voices.setVisible (false); oscil.setVisible (false); subPage.setVisible (false); padPage.setVisible (true); padPage.toFront (false); };
                   subTab.setWantsKeyboardFocus (false);
                   subTab.setMouseClickGrabsKeyboardFocus (false);
                   addAndMakeVisible (subTab);
-                  subTab.onClick = [this] { masterPage.setVisible (false); fxPage.setVisible (false); padPage.setVisible (false); voices.setVisible (false); oscil.setVisible (false); subPage.setVisible (true); subPage.toFront (false); };
+                  subTab.onClick = [this] { modPage.setVisible (false); masterPage.setVisible (false); fxPage.setVisible (false); padPage.setVisible (false); voices.setVisible (false); oscil.setVisible (false); subPage.setVisible (true); subPage.toFront (false); };
                   oscilTab.setWantsKeyboardFocus (false);
                   oscilTab.setMouseClickGrabsKeyboardFocus (false);
                   addAndMakeVisible (oscilTab);
-                  globalTab.onClick = [this] { masterPage.setVisible (false); fxPage.setVisible (false); padPage.setVisible (false); subPage.setVisible (false); voices.setVisible (false); oscil.setVisible (false); };
-                  voiceTab.onClick  = [this] { masterPage.setVisible (false); fxPage.setVisible (false); padPage.setVisible (false); subPage.setVisible (false); oscil.setVisible (false); voices.setVisible (true); voices.toFront (false); };
-                  oscilTab.onClick  = [this] { masterPage.setVisible (false); fxPage.setVisible (false); padPage.setVisible (false); subPage.setVisible (false); voices.setVisible (false); oscil.setVisible (true); oscil.toFront (false); };
+                  globalTab.onClick = [this] { modPage.setVisible (false); masterPage.setVisible (false); fxPage.setVisible (false); padPage.setVisible (false); subPage.setVisible (false); voices.setVisible (false); oscil.setVisible (false); };
+                  voiceTab.onClick  = [this] { modPage.setVisible (false); masterPage.setVisible (false); fxPage.setVisible (false); padPage.setVisible (false); subPage.setVisible (false); oscil.setVisible (false); voices.setVisible (true); voices.toFront (false); };
+                  oscilTab.onClick  = [this] { modPage.setVisible (false); masterPage.setVisible (false); fxPage.setVisible (false); padPage.setVisible (false); subPage.setVisible (false); voices.setVisible (false); oscil.setVisible (true); oscil.toFront (false); };
                   const char* titles[] = { "AMPLITUDE", "FREQUENCY  (and Part)", "FILTER" };
                   for (int i = 0; i < 3; ++i)
                   {
@@ -1956,7 +2020,7 @@ jobs:
                   status.setColour (juce::Label::textColourId, juce::Colour (0xff1fd18a));
                   setSize (980, 580);
 
-                  status.setText ("ZYNNM XT J14", juce::dontSendNotification);
+                  status.setText ("ZYNNM XT J15", juce::dontSendNotification);
                   setSize (980, 580);
               }
 
@@ -1970,6 +2034,7 @@ jobs:
                   padPage.load (saved);
                   fxPage.load (saved);
                   masterPage.load (saved);
+                  modPage.load (saved);
                   int v = filterType.getSelectedId() - 1;
                   fetch (saved, ADG "GlobalFilter/Ptype", v);
                   filterType.setSelectedId (v + 1, juce::dontSendNotification);
@@ -1991,39 +2056,6 @@ jobs:
                   }
               }
 
-              std::function<void (const juce::File&)> openFile, saveFile;
-
-              void addPresetButtons()
-              {
-                  for (auto* b : { &openButton, &saveButton })
-                  {
-                      b->setWantsKeyboardFocus (false);
-                      addAndMakeVisible (b);
-                  }
-                  openButton.setBounds (600, 8, 80, 24);
-                  saveButton.setBounds (686, 8, 80, 24);
-                  status.setBounds (770, 0, getWidth() - 778, status.getBottom());
-                  openButton.onClick = [this] { choose (false); };
-                  saveButton.onClick = [this] { choose (true); };
-              }
-
-              void choose (bool saving)
-              {
-                  chooser = std::make_unique<juce::FileChooser> (saving ? "Save preset" : "Open preset", juce::File(),
-                                                                 saving ? "*.xmz" : "*.xiz;*.xmz");
-                  const int flags = saving ? (juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::warnAboutOverwriting)
-                                           : (juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles);
-                  chooser->launchAsync (flags, [this, saving] (const juce::FileChooser& c)
-                  {
-                      const auto file = c.getResult();
-                      if (file == juce::File()) return;
-                      if (saving) saveFile (file.withFileExtension ("xmz"));
-                      else        openFile (file);
-                  });
-              }
-
-              juce::TextButton openButton { "OPEN" }, saveButton { "SAVE" };
-              std::unique_ptr<juce::FileChooser> chooser;
               void showKnob (size_t i, int v) { knobs[i]->show (v); }   // follow FL automation
 
               void resized() override
@@ -2060,11 +2092,13 @@ jobs:
                   padPage.setBounds (voices.getBounds());
                   fxPage.setBounds (voices.getBounds());
                   masterPage.setBounds (voices.getBounds());
+                  modPage.setBounds (voices.getBounds());
+                  modTab.setBounds (598, 8, 80, 24);
                   masterTab.setBounds (512, 8, 80, 24);
                   fxTab.setBounds (428, 8, 80, 24);
                   padTab.setBounds (344, 8, 80, 24);
                   subTab.setBounds (260, 8, 80, 24);
-                  status.setBounds (600, 0, getWidth() - 608, status.getBottom());
+                  status.setBounds (686, 0, getWidth() - 694, status.getBottom());
               }
 
               void paint (juce::Graphics& g) override { g.fillAll (juce::Colour (0xff0b1020)); }
@@ -2086,6 +2120,8 @@ jobs:
               PadPage padPage { engine };
               FxPage fxPage { engine };
               GlobalPage masterPage { engine };
+              ModPage modPage { engine };
+              juce::TextButton modTab { "MOD" };
               juce::TextButton masterTab { "GLOBAL" };
               juce::TextButton fxTab { "FX" };
               juce::TextButton padTab { "PAD" };
@@ -2127,9 +2163,6 @@ jobs:
               void (*render) (void*, float*, float*, int) = nullptr;
               void (*set) (void*, const char*, int) = nullptr;
               void (*midi) (void*, const unsigned char*, int) = nullptr;
-              int (*get) (void*, const char*, int*) = nullptr;
-              int (*load) (void*, const char*) = nullptr;
-              int (*save) (void*, const char*) = nullptr;
               bool ok = false;
 
               Engine()
@@ -2143,11 +2176,8 @@ jobs:
                   render  = reinterpret_cast<decltype (render)>  (dll->getFunction ("zyn_render"));
                   set     = reinterpret_cast<decltype (set)>     (dll->getFunction ("zyn_set"));
                   midi    = reinterpret_cast<decltype (midi)>    (dll->getFunction ("zyn_midi"));
-                  get  = reinterpret_cast<decltype (get)>  (dll->getFunction ("zyn_get"));
-                  load = reinterpret_cast<decltype (load)> (dll->getFunction ("zyn_load"));
-                  save = reinterpret_cast<decltype (save)> (dll->getFunction ("zyn_save"));
-                  ok = get && load && save && logInit && create && destroy && render && set && midi;
-                  if (ok) logInit (juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("zynnm-j14-log.txt").getFullPathName().toRawUTF8());
+                  ok = logInit && create && destroy && render && set && midi;
+                  if (ok) logInit (juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("zynnm-j15-log.txt").getFullPathName().toRawUTF8());
               }
           };
 
@@ -2177,7 +2207,6 @@ jobs:
                   const juce::ScopedLock sl (lock);
                   engine = api.create (rate, 128);
                   if (engine) for (const auto& s : extra) api.set (engine, s.first.toRawUTF8(), s.second);
-                  loadBlob();
                   currentRate = rate;
                   for (size_t i = 0; i < params.size(); ++i) sent[i] = specs[i].def;
               }
@@ -2220,13 +2249,6 @@ jobs:
                           e->setAttribute ("v", s.second);
                       }
                   }
-                  if (engine)
-                  {
-                      juce::TemporaryFile temp (".xmz");
-                      juce::MemoryBlock data;
-                      if (api.save (engine, temp.getFile().getFullPathName().toRawUTF8()) && temp.getFile().loadFileAsData (data))
-                          xml.setAttribute ("engine", data.toBase64Encoding());
-                  }
                   copyXmlToBinary (xml, out);
               }
               void setStateInformation (const void* data, int size) override
@@ -2234,13 +2256,6 @@ jobs:
                   if (auto xml = getXmlFromBinary (data, size))
                   {
                       for (auto* p : params) *p = xml->getIntAttribute (p->paramID, p->get());
-                      if (xml->hasAttribute ("engine"))   // newer projects: the engine file has everything
-                      {
-                          blob.reset();
-                          blob.fromBase64Encoding (xml->getStringAttribute ("engine"));
-                          loadBlob();
-                          return;
-                      }
                       reload = true;
                       const juce::ScopedLock sl (lock);
                       for (auto* e : xml->getChildIterator())
@@ -2268,48 +2283,6 @@ jobs:
           private:
               void close() { const juce::ScopedLock sl (lock); if (engine) api.destroy (engine); engine = nullptr; }
 
-              void openPreset (const juce::File& file)
-              {
-                  if (! engine) return;
-                  api.load (engine, file.getFullPathName().toRawUTF8());
-                  readBack();
-              }
-              void savePreset (const juce::File& file)
-              {
-                  if (engine) api.save (engine, file.getFullPathName().toRawUTF8());
-              }
-              void readBack()   // ask the engine for every setting the screens show
-              {
-                  if (! engine || ! screen) return;
-                  std::set<juce::String> paths;
-                  probe = &paths;
-                  screen->restore ({});
-                  probe = nullptr;
-                  std::map<juce::String, int> now;
-                  int v = 0;
-                  for (const auto& p : paths)
-                      if (api.get (engine, p.toRawUTF8(), &v)) now[p] = v;
-                  for (size_t i = 0; i < params.size(); ++i)
-                      if (api.get (engine, specs[i].path, &v)) { *params[i] = v; sent[i] = params[i]->get(); }
-                  {
-                      const juce::ScopedLock sl (lock);
-                      extra = now;
-                  }
-                  screen->restore (now);
-              }
-              void loadBlob()
-              {
-                  if (! engine || blob.getSize() == 0) return;
-                  juce::TemporaryFile temp (".xmz");
-                  temp.getFile().replaceWithData (blob.getData(), blob.getSize());
-                  api.load (engine, temp.getFile().getFullPathName().toRawUTF8());
-                  blob.reset();
-                  needRead = true;
-                  reload = true;
-              }
-
-              juce::MemoryBlock blob;
-              std::atomic<bool> needRead { false };
               void fromScreen (const char* path, int value)
               {
                   if (value == -100000)   // the screen asks us to forget an old saved setting
@@ -2350,9 +2323,6 @@ jobs:
                       plugin.screen = std::make_unique<ZynScreen> (plugin.keyState,
                           [&p] (const char* path, int v) { p.fromScreen (path, v); });
                   addAndMakeVisible (*plugin.screen);
-                  plugin.screen->openFile = [&p] (const juce::File& f) { p.openPreset (f); };
-                  plugin.screen->saveFile = [&p] (const juce::File& f) { p.savePreset (f); };
-                  plugin.screen->addPresetButtons();
                   setSize (980, 580);
                   restoreScreen();
                   timerCallback();
@@ -2373,7 +2343,6 @@ jobs:
 
               void timerCallback() override
               {
-                  if (plugin.needRead.exchange (false)) plugin.readBack();
                   if (plugin.reload.exchange (false)) restoreScreen();
                   for (size_t i = 0; i < plugin.params.size(); ++i)
                       plugin.screen->showKnob (i, plugin.params[i]->get());
@@ -2411,5 +2380,5 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: zynnm-xt-j14-vst3
+          name: zynnm-xt-j15-vst3
           path: out/

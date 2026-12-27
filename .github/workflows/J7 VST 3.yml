@@ -410,7 +410,7 @@ jobs:
           mkdir -p plugin out
           cd plugin
           cat > Plugin.cpp <<'PL_EOF'
-          // J12 VST3: the standalone screens inside the plugin. Sound engine = ZynEngine.dll.
+          // J13 VST3: the standalone screens inside the plugin. Sound engine = ZynEngine.dll.
           #include <JuceHeader.h>
           #include <map>
           #include <cstring>
@@ -1677,6 +1677,73 @@ jobs:
               juce::Label name[maxPar];
           };
 
+          // Settings that act on the whole synth, as in the original master window.
+          class GlobalPage : public juce::Component
+          {
+              static constexpr int num = 3;
+
+          public:
+              GlobalPage (std::unique_ptr<ZynEngine>& e) : engine (e)
+              {
+                  setOpaque (true);
+                  static const char* label[num] = { "Master volume", "Key shift", "Fine detune" };
+                  for (int i = 0; i < num; ++i)
+                  {
+                      auto& s = knob[i];
+                      s.setSliderStyle (juce::Slider::RotaryHorizontalVerticalDrag);
+                      s.setTextBoxStyle (juce::Slider::TextBoxBelow, true, 60, 20);
+                      s.setWantsKeyboardFocus (false);
+                      s.setMouseClickGrabsKeyboardFocus (false);
+                      if (i == 1) s.setRange (-64.0, 63.0, 1.0);   // shown as semitones
+                      else        s.setRange (0.0, 127.0, 1.0);
+                      s.setDoubleClickReturnValue (true, i == 0 ? 80 : i == 1 ? 0 : 64);
+                      val[i] = i == 0 ? 80 : 64;
+                      s.onValueChange = [this, i]
+                      {
+                          val[i] = (int) knob[i].getValue() + (i == 1 ? 64 : 0);
+                          if (engine) engine->setParam (path (i), val[i]);
+                      };
+                      name[i].setText (label[i], juce::dontSendNotification);
+                      name[i].setJustificationType (juce::Justification::centred);
+                      addAndMakeVisible (s);
+                      addAndMakeVisible (name[i]);
+                  }
+                  show();
+              }
+
+              void load (const std::map<juce::String, int>& saved)
+              {
+                  for (int i = 0; i < num; ++i) fetch (saved, path (i), val[i]);
+                  show();
+              }
+
+              void paint (juce::Graphics& g) override { g.fillAll (juce::Colour (0xff101c48)); }
+
+              void resized() override
+              {
+                  for (int i = 0; i < num; ++i)
+                  {
+                      name[i].setBounds (60 + i * 200, 60, 140, 20);
+                      knob[i].setBounds (60 + i * 200, 84, 140, 140);
+                  }
+              }
+
+          private:
+              static const char* path (int i)
+              {
+                  return i == 0 ? "/Pvolume" : i == 1 ? "/Pkeyshift" : "/microtonal/Pglobalfinedetune";
+              }
+              void show()
+              {
+                  for (int i = 0; i < num; ++i) knob[i].setValue (val[i] - (i == 1 ? 64 : 0), juce::dontSendNotification);
+              }
+
+              std::unique_ptr<ZynEngine>& engine;
+              int val[num] = {};
+              juce::Slider knob[num];
+              juce::Label name[num];
+          };
+
           class ZynScreen : public juce::Component
           {
           public:
@@ -1754,24 +1821,36 @@ jobs:
                   addChildComponent (subPage);
                   addChildComponent (padPage);
                   addChildComponent (fxPage);
+                  addChildComponent (masterPage);
+                  masterTab.setWantsKeyboardFocus (false);
+                  masterTab.setMouseClickGrabsKeyboardFocus (false);
+                  addAndMakeVisible (masterTab);
+                  masterTab.onClick = [this]
+                  {
+                      for (auto* p : { (juce::Component*) &voices, (juce::Component*) &oscil, (juce::Component*) &subPage,
+                                       (juce::Component*) &padPage, (juce::Component*) &fxPage })
+                          p->setVisible (false);
+                      masterPage.setVisible (true);
+                      masterPage.toFront (false);
+                  };
                   fxTab.setWantsKeyboardFocus (false);
                   fxTab.setMouseClickGrabsKeyboardFocus (false);
                   addAndMakeVisible (fxTab);
-                  fxTab.onClick = [this] { voices.setVisible (false); oscil.setVisible (false); subPage.setVisible (false); padPage.setVisible (false); fxPage.setVisible (true); fxPage.toFront (false); };
+                  fxTab.onClick = [this] { masterPage.setVisible (false); voices.setVisible (false); oscil.setVisible (false); subPage.setVisible (false); padPage.setVisible (false); fxPage.setVisible (true); fxPage.toFront (false); };
                   padTab.setWantsKeyboardFocus (false);
                   padTab.setMouseClickGrabsKeyboardFocus (false);
                   addAndMakeVisible (padTab);
-                  padTab.onClick = [this] { fxPage.setVisible (false); voices.setVisible (false); oscil.setVisible (false); subPage.setVisible (false); padPage.setVisible (true); padPage.toFront (false); };
+                  padTab.onClick = [this] { masterPage.setVisible (false); fxPage.setVisible (false); voices.setVisible (false); oscil.setVisible (false); subPage.setVisible (false); padPage.setVisible (true); padPage.toFront (false); };
                   subTab.setWantsKeyboardFocus (false);
                   subTab.setMouseClickGrabsKeyboardFocus (false);
                   addAndMakeVisible (subTab);
-                  subTab.onClick = [this] { fxPage.setVisible (false); padPage.setVisible (false); voices.setVisible (false); oscil.setVisible (false); subPage.setVisible (true); subPage.toFront (false); };
+                  subTab.onClick = [this] { masterPage.setVisible (false); fxPage.setVisible (false); padPage.setVisible (false); voices.setVisible (false); oscil.setVisible (false); subPage.setVisible (true); subPage.toFront (false); };
                   oscilTab.setWantsKeyboardFocus (false);
                   oscilTab.setMouseClickGrabsKeyboardFocus (false);
                   addAndMakeVisible (oscilTab);
-                  globalTab.onClick = [this] { fxPage.setVisible (false); padPage.setVisible (false); subPage.setVisible (false); voices.setVisible (false); oscil.setVisible (false); };
-                  voiceTab.onClick  = [this] { fxPage.setVisible (false); padPage.setVisible (false); subPage.setVisible (false); oscil.setVisible (false); voices.setVisible (true); voices.toFront (false); };
-                  oscilTab.onClick  = [this] { fxPage.setVisible (false); padPage.setVisible (false); subPage.setVisible (false); voices.setVisible (false); oscil.setVisible (true); oscil.toFront (false); };
+                  globalTab.onClick = [this] { masterPage.setVisible (false); fxPage.setVisible (false); padPage.setVisible (false); subPage.setVisible (false); voices.setVisible (false); oscil.setVisible (false); };
+                  voiceTab.onClick  = [this] { masterPage.setVisible (false); fxPage.setVisible (false); padPage.setVisible (false); subPage.setVisible (false); oscil.setVisible (false); voices.setVisible (true); voices.toFront (false); };
+                  oscilTab.onClick  = [this] { masterPage.setVisible (false); fxPage.setVisible (false); padPage.setVisible (false); subPage.setVisible (false); voices.setVisible (false); oscil.setVisible (true); oscil.toFront (false); };
                   const char* titles[] = { "AMPLITUDE", "FREQUENCY  (and Part)", "FILTER" };
                   for (int i = 0; i < 3; ++i)
                   {
@@ -1783,7 +1862,7 @@ jobs:
                   status.setColour (juce::Label::textColourId, juce::Colour (0xff1fd18a));
                   setSize (980, 580);
 
-                  status.setText ("ZYNNM XT J12", juce::dontSendNotification);
+                  status.setText ("ZYNNM XT J13", juce::dontSendNotification);
                   setSize (980, 580);
               }
 
@@ -1796,6 +1875,7 @@ jobs:
                   subPage.load (saved);
                   padPage.load (saved);
                   fxPage.load (saved);
+                  masterPage.load (saved);
                   int v = filterType.getSelectedId() - 1;
                   fetch (saved, ADG "GlobalFilter/Ptype", v);
                   filterType.setSelectedId (v + 1, juce::dontSendNotification);
@@ -1852,10 +1932,12 @@ jobs:
                   subPage.setBounds (voices.getBounds());
                   padPage.setBounds (voices.getBounds());
                   fxPage.setBounds (voices.getBounds());
+                  masterPage.setBounds (voices.getBounds());
+                  masterTab.setBounds (512, 8, 80, 24);
                   fxTab.setBounds (428, 8, 80, 24);
                   padTab.setBounds (344, 8, 80, 24);
                   subTab.setBounds (260, 8, 80, 24);
-                  status.setBounds (516, 0, getWidth() - 524, status.getBottom());
+                  status.setBounds (600, 0, getWidth() - 608, status.getBottom());
               }
 
               void paint (juce::Graphics& g) override { g.fillAll (juce::Colour (0xff0b1020)); }
@@ -1876,6 +1958,8 @@ jobs:
               SubPage subPage { engine };
               PadPage padPage { engine };
               FxPage fxPage { engine };
+              GlobalPage masterPage { engine };
+              juce::TextButton masterTab { "GLOBAL" };
               juce::TextButton fxTab { "FX" };
               juce::TextButton padTab { "PAD" };
               juce::TextButton subTab { "SUB" };
@@ -1930,7 +2014,7 @@ jobs:
                   set     = reinterpret_cast<decltype (set)>     (dll->getFunction ("zyn_set"));
                   midi    = reinterpret_cast<decltype (midi)>    (dll->getFunction ("zyn_midi"));
                   ok = logInit && create && destroy && render && set && midi;
-                  if (ok) logInit (juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("zynnm-j12-log.txt").getFullPathName().toRawUTF8());
+                  if (ok) logInit (juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("zynnm-j13-log.txt").getFullPathName().toRawUTF8());
               }
           };
 
@@ -2133,5 +2217,5 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: zynnm-xt-j12-vst3
+          name: zynnm-xt-j13-vst3
           path: out/

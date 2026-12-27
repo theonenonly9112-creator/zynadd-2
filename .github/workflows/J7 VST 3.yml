@@ -142,6 +142,10 @@ jobs:
 
               // Change one engine setting, e.g. "/part0/Pvolume". Safe to call from the screen.
               void setParam (const char* path, int value);
+              // Presets. These run on the engine's own worker thread and wait for it.
+              bool get  (const char* path, int& value);
+              bool load (const char* file);   // .xiz (instrument) or .xmz (everything)
+              bool save (const char* file);   // .xmz
               // Send one raw MIDI message (status byte + data bytes).
               void midi (const unsigned char* data, int numBytes);
 
@@ -172,6 +176,10 @@ jobs:
           #include <map>
           #include <mutex>
           #include <string>
+          #include <atomic>
+          #include <cmath>
+          #include <cstdarg>
+          #include <functional>
           #include <ctime>
           #include <thread>
           #include <utility>
@@ -210,6 +218,8 @@ jobs:
               unsigned                  sampleRate = 44100;
               std::mutex                 queueLock;
               std::map<std::string, int> queue;   // only the newest value of each setting is kept
+              std::function<void()> job;
+              std::atomic<bool> jobDone { true };
 
               // The middleware may replace the Master (for example when a file is loaded).
               static void masterChanged (void* self, zyn::Master* m)
@@ -250,12 +260,17 @@ jobs:
                           std::lock_guard<std::mutex> lock (impl->queueLock);
                           changes.swap (impl->queue);
                       }
+                      if (! impl->jobDone)
+                      {
+                          try { impl->job(); } catch (...) { zynLog ("preset job failed"); }
+                          impl->jobDone = true;
+                      }
                       for (int pass = 0; pass < 4; ++pass)   // order: effect type, settings, effect knobs, rebuilds
                       for (const auto& c : changes)
                           if (pass != (c.first.find ("/prepare") != std::string::npos ? 3 : c.first.find ("/parameter") != std::string::npos ? 2
                                        : c.first.find ("/efftype") != std::string::npos ? 0 : 1)) continue;
                           else if (c.first.find ("Ppadenabled") != std::string::npos && c.second) { padMade = true; impl->middleware->transmitMsg (c.first.c_str(), "T"); }
-                          else if (! padMade && c.first.find ("/padpars/") != std::string::npos) continue;   // PADsynth not created yet
+                          else if (! padMade && impl->middleware->spawnMaster()->part[0]->kit[0].padpars == nullptr && c.first.find ("/padpars/") != std::string::npos) continue;   // PADsynth not created yet
                           else
                           if (c.first.find ("/prepare") != std::string::npos)   // rebuild the waveform
                               impl->middleware->transmitMsg (c.first.c_str(), "");
@@ -292,6 +307,79 @@ jobs:
           {
               std::lock_guard<std::mutex> lock (impl->queueLock);
               impl->queue[path] = value;
+          }
+          namespace
+          {
+          struct Catch : public rtosc::RtData   // collects the answer to one question
+          {
+              char type = 0;
+              int i = 0;
+              float f = 0;
+              void reply (const char*, const char* args, ...) override
+              {
+                  va_list va;
+                  va_start (va, args);
+                  type = args[0];
+                  if (type == 'i' || type == 'c') i = va_arg (va, int);
+                  if (type == 'f') f = (float) va_arg (va, double);
+                  va_end (va);
+              }
+              void reply (const char* msg) override
+              {
+                  type = rtosc_type (msg, 0);
+                  if (type == 'i' || type == 'c') i = rtosc_argument (msg, 0).i;
+                  if (type == 'f') f = rtosc_argument (msg, 0).f;
+              }
+          };
+          }
+
+          static void runJob (std::atomic<bool>& done, std::function<void()>& slot, std::function<void()> work)
+          {
+              slot = std::move (work);
+              done = false;
+              while (! done) std::this_thread::sleep_for (std::chrono::milliseconds (2));
+          }
+
+          bool ZynEngine::get (const char* path, int& value)
+          {
+              bool ok = false;
+              runJob (impl->jobDone, impl->job, [&]
+              {
+                  char msg[1024], loc[1024] = {};
+                  if (rtosc_message (msg, sizeof (msg), path, "") == 0) return;
+                  Catch d;
+                  d.loc = loc;
+                  d.loc_size = sizeof (loc);
+                  d.obj = impl->middleware->spawnMaster();
+                  zyn::Master::ports.dispatch (msg, d, true);
+                  if (d.type == 'i' || d.type == 'c') value = d.i;
+                  else if (d.type == 'T') value = 1;
+                  else if (d.type == 'F') value = 0;
+                  else if (d.type == 'f') value = (int) std::lround (std::string (path).find ("Lfo/Pfreq") != std::string::npos ? d.f * 127.0f : d.f);
+                  else return;
+                  ok = true;
+              });
+              return ok;
+          }
+
+          bool ZynEngine::load (const char* file)
+          {
+              const std::string name (file);
+              const bool instrument = name.size() > 4 && (name.substr (name.size() - 4) == ".xiz" || name.substr (name.size() - 4) == ".XIZ");
+              runJob (impl->jobDone, impl->job, [&]
+              {
+                  if (instrument) impl->middleware->transmitMsg ("/load_xiz", "is", 0, name.c_str());
+                  else            impl->middleware->transmitMsg ("/load_xmz", "s", name.c_str());
+              });
+              std::this_thread::sleep_for (std::chrono::milliseconds (400));   // the audio side swaps it in
+              return true;
+          }
+
+          bool ZynEngine::save (const char* file)
+          {
+              bool ok = false;
+              runJob (impl->jobDone, impl->job, [&] { ok = impl->middleware->spawnMaster()->saveXML (file) >= 0; });
+              return ok;
           }
           void ZynEngine::render (float* left, float* right, int numSamples)
           {
@@ -371,6 +459,9 @@ jobs:
           API void zyn_render (void* e, float* l, float* r, int n)   { static_cast<ZynEngine*> (e)->render (l, r, n); }
           API void zyn_set (void* e, const char* path, int v)        { static_cast<ZynEngine*> (e)->setParam (path, v); }
           API void zyn_midi (void* e, const unsigned char* d, int n) { static_cast<ZynEngine*> (e)->midi (d, n); }
+          API int zyn_get (void* e, const char* p, int* v) { return static_cast<ZynEngine*> (e)->get (p, *v) ? 1 : 0; }
+          API int zyn_load (void* e, const char* f)        { return static_cast<ZynEngine*> (e)->load (f) ? 1 : 0; }
+          API int zyn_save (void* e, const char* f)        { return static_cast<ZynEngine*> (e)->save (f) ? 1 : 0; }
           API_EOF
           cat > CMakeLists.txt <<'CM_EOF'
           cmake_minimum_required(VERSION 3.15)
@@ -410,9 +501,10 @@ jobs:
           mkdir -p plugin out
           cd plugin
           cat > Plugin.cpp <<'PL_EOF'
-          // J13 VST3: the standalone screens inside the plugin. Sound engine = ZynEngine.dll.
+          // J14 VST3: the standalone screens inside the plugin. Sound engine = ZynEngine.dll.
           #include <JuceHeader.h>
           #include <map>
+          #include <set>
           #include <cstring>
 
           // What the screens talk to (the real engine is in the DLL).
@@ -423,10 +515,12 @@ jobs:
           };
           static inline void zynLog (const char*) {}
 
+          static std::set<juce::String>* probe = nullptr;
           // Read one saved setting; leaves the value alone if it was never saved.
           template <typename T>
           static void fetch (const std::map<juce::String, int>& saved, const juce::String& path, T& value)
           {
+              if (probe != nullptr) probe->insert (path);
               const auto it = saved.find (path);
               if (it != saved.end()) value = static_cast<T> (it->second);
           }
@@ -1862,7 +1956,7 @@ jobs:
                   status.setColour (juce::Label::textColourId, juce::Colour (0xff1fd18a));
                   setSize (980, 580);
 
-                  status.setText ("ZYNNM XT J13", juce::dontSendNotification);
+                  status.setText ("ZYNNM XT J14", juce::dontSendNotification);
                   setSize (980, 580);
               }
 
@@ -1897,6 +1991,39 @@ jobs:
                   }
               }
 
+              std::function<void (const juce::File&)> openFile, saveFile;
+
+              void addPresetButtons()
+              {
+                  for (auto* b : { &openButton, &saveButton })
+                  {
+                      b->setWantsKeyboardFocus (false);
+                      addAndMakeVisible (b);
+                  }
+                  openButton.setBounds (600, 8, 80, 24);
+                  saveButton.setBounds (686, 8, 80, 24);
+                  status.setBounds (770, 0, getWidth() - 778, status.getBottom());
+                  openButton.onClick = [this] { choose (false); };
+                  saveButton.onClick = [this] { choose (true); };
+              }
+
+              void choose (bool saving)
+              {
+                  chooser = std::make_unique<juce::FileChooser> (saving ? "Save preset" : "Open preset", juce::File(),
+                                                                 saving ? "*.xmz" : "*.xiz;*.xmz");
+                  const int flags = saving ? (juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::warnAboutOverwriting)
+                                           : (juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles);
+                  chooser->launchAsync (flags, [this, saving] (const juce::FileChooser& c)
+                  {
+                      const auto file = c.getResult();
+                      if (file == juce::File()) return;
+                      if (saving) saveFile (file.withFileExtension ("xmz"));
+                      else        openFile (file);
+                  });
+              }
+
+              juce::TextButton openButton { "OPEN" }, saveButton { "SAVE" };
+              std::unique_ptr<juce::FileChooser> chooser;
               void showKnob (size_t i, int v) { knobs[i]->show (v); }   // follow FL automation
 
               void resized() override
@@ -2000,6 +2127,9 @@ jobs:
               void (*render) (void*, float*, float*, int) = nullptr;
               void (*set) (void*, const char*, int) = nullptr;
               void (*midi) (void*, const unsigned char*, int) = nullptr;
+              int (*get) (void*, const char*, int*) = nullptr;
+              int (*load) (void*, const char*) = nullptr;
+              int (*save) (void*, const char*) = nullptr;
               bool ok = false;
 
               Engine()
@@ -2013,8 +2143,11 @@ jobs:
                   render  = reinterpret_cast<decltype (render)>  (dll->getFunction ("zyn_render"));
                   set     = reinterpret_cast<decltype (set)>     (dll->getFunction ("zyn_set"));
                   midi    = reinterpret_cast<decltype (midi)>    (dll->getFunction ("zyn_midi"));
-                  ok = logInit && create && destroy && render && set && midi;
-                  if (ok) logInit (juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("zynnm-j13-log.txt").getFullPathName().toRawUTF8());
+                  get  = reinterpret_cast<decltype (get)>  (dll->getFunction ("zyn_get"));
+                  load = reinterpret_cast<decltype (load)> (dll->getFunction ("zyn_load"));
+                  save = reinterpret_cast<decltype (save)> (dll->getFunction ("zyn_save"));
+                  ok = get && load && save && logInit && create && destroy && render && set && midi;
+                  if (ok) logInit (juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("zynnm-j14-log.txt").getFullPathName().toRawUTF8());
               }
           };
 
@@ -2044,6 +2177,7 @@ jobs:
                   const juce::ScopedLock sl (lock);
                   engine = api.create (rate, 128);
                   if (engine) for (const auto& s : extra) api.set (engine, s.first.toRawUTF8(), s.second);
+                  loadBlob();
                   currentRate = rate;
                   for (size_t i = 0; i < params.size(); ++i) sent[i] = specs[i].def;
               }
@@ -2086,6 +2220,13 @@ jobs:
                           e->setAttribute ("v", s.second);
                       }
                   }
+                  if (engine)
+                  {
+                      juce::TemporaryFile temp (".xmz");
+                      juce::MemoryBlock data;
+                      if (api.save (engine, temp.getFile().getFullPathName().toRawUTF8()) && temp.getFile().loadFileAsData (data))
+                          xml.setAttribute ("engine", data.toBase64Encoding());
+                  }
                   copyXmlToBinary (xml, out);
               }
               void setStateInformation (const void* data, int size) override
@@ -2093,6 +2234,13 @@ jobs:
                   if (auto xml = getXmlFromBinary (data, size))
                   {
                       for (auto* p : params) *p = xml->getIntAttribute (p->paramID, p->get());
+                      if (xml->hasAttribute ("engine"))   // newer projects: the engine file has everything
+                      {
+                          blob.reset();
+                          blob.fromBase64Encoding (xml->getStringAttribute ("engine"));
+                          loadBlob();
+                          return;
+                      }
                       reload = true;
                       const juce::ScopedLock sl (lock);
                       for (auto* e : xml->getChildIterator())
@@ -2120,6 +2268,48 @@ jobs:
           private:
               void close() { const juce::ScopedLock sl (lock); if (engine) api.destroy (engine); engine = nullptr; }
 
+              void openPreset (const juce::File& file)
+              {
+                  if (! engine) return;
+                  api.load (engine, file.getFullPathName().toRawUTF8());
+                  readBack();
+              }
+              void savePreset (const juce::File& file)
+              {
+                  if (engine) api.save (engine, file.getFullPathName().toRawUTF8());
+              }
+              void readBack()   // ask the engine for every setting the screens show
+              {
+                  if (! engine || ! screen) return;
+                  std::set<juce::String> paths;
+                  probe = &paths;
+                  screen->restore ({});
+                  probe = nullptr;
+                  std::map<juce::String, int> now;
+                  int v = 0;
+                  for (const auto& p : paths)
+                      if (api.get (engine, p.toRawUTF8(), &v)) now[p] = v;
+                  for (size_t i = 0; i < params.size(); ++i)
+                      if (api.get (engine, specs[i].path, &v)) { *params[i] = v; sent[i] = params[i]->get(); }
+                  {
+                      const juce::ScopedLock sl (lock);
+                      extra = now;
+                  }
+                  screen->restore (now);
+              }
+              void loadBlob()
+              {
+                  if (! engine || blob.getSize() == 0) return;
+                  juce::TemporaryFile temp (".xmz");
+                  temp.getFile().replaceWithData (blob.getData(), blob.getSize());
+                  api.load (engine, temp.getFile().getFullPathName().toRawUTF8());
+                  blob.reset();
+                  needRead = true;
+                  reload = true;
+              }
+
+              juce::MemoryBlock blob;
+              std::atomic<bool> needRead { false };
               void fromScreen (const char* path, int value)
               {
                   if (value == -100000)   // the screen asks us to forget an old saved setting
@@ -2160,6 +2350,9 @@ jobs:
                       plugin.screen = std::make_unique<ZynScreen> (plugin.keyState,
                           [&p] (const char* path, int v) { p.fromScreen (path, v); });
                   addAndMakeVisible (*plugin.screen);
+                  plugin.screen->openFile = [&p] (const juce::File& f) { p.openPreset (f); };
+                  plugin.screen->saveFile = [&p] (const juce::File& f) { p.savePreset (f); };
+                  plugin.screen->addPresetButtons();
                   setSize (980, 580);
                   restoreScreen();
                   timerCallback();
@@ -2180,6 +2373,7 @@ jobs:
 
               void timerCallback() override
               {
+                  if (plugin.needRead.exchange (false)) plugin.readBack();
                   if (plugin.reload.exchange (false)) restoreScreen();
                   for (size_t i = 0; i < plugin.params.size(); ++i)
                       plugin.screen->showKnob (i, plugin.params[i]->get());
@@ -2217,5 +2411,5 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: zynnm-xt-j13-vst3
+          name: zynnm-xt-j14-vst3
           path: out/

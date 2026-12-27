@@ -174,6 +174,7 @@ jobs:
           #include <map>
           #include <mutex>
           #include <string>
+          #include <cstdlib>
           #include <atomic>
           #include <vector>
           #include "Params/ADnoteParameters.h"
@@ -252,7 +253,7 @@ jobs:
               zynLog ("ZynEngine: starting middleware thread");
               impl->worker  = std::thread ([this]
               {
-                  bool padMade = false;
+                  int padMade = 0;   // one bit per kit layer
                   while (impl->running)
                   {
                       std::map<std::string, int> changes;
@@ -276,14 +277,16 @@ jobs:
                       for (const auto& c : changes)
                           if (pass != (c.first.find ("/prepare") != std::string::npos ? 3 : c.first.find ("/parameter") != std::string::npos ? 2
                                        : c.first.find ("/efftype") != std::string::npos ? 0 : 1)) continue;
-                          else if (c.first.find ("Ppadenabled") != std::string::npos && c.second) { padMade = true; impl->middleware->transmitMsg (c.first.c_str(), "T"); }
-                          else if (! padMade && c.first.find ("/padpars/") != std::string::npos) continue;   // PADsynth not created yet
+                          else if (c.first.find ("Ppadenabled") != std::string::npos && c.second) { padMade |= 1 << std::atoi (c.first.c_str() + 10); impl->middleware->transmitMsg (c.first.c_str(), "T"); }
+                          else if (c.first.find ("/padpars/") != std::string::npos && ! (padMade & (1 << std::atoi (c.first.c_str() + 10)))) continue;   // PADsynth not created yet
                           else
                           if (c.first.find ("/prepare") != std::string::npos)   // rebuild the waveform
                               impl->middleware->transmitMsg (c.first.c_str(), "");
                           else if (c.first.find ("PFMEnabled") != std::string::npos)   // a list, not an on/off switch
                               impl->middleware->transmitMsg (c.first.c_str(), "i", c.second);
-                          else if (c.first.find ("PStereo") != std::string::npos || c.first.find ("Penabled") != std::string::npos
+                          else if (c.first.find ("PStereo") != std::string::npos || c.first.find ("Pmuted") != std::string::npos
+                          || c.first.find (".receive") != std::string::npos || c.first.find ("portamento.portamento") != std::string::npos
+                          || c.first.find ("Ppolymode") != std::string::npos || c.first.find ("Plegatomode") != std::string::npos || c.first.find ("Penabled") != std::string::npos
                           || c.first.find ("Pprotectthefundamental") != std::string::npos || c.first.find ("Pcontinous") != std::string::npos
                           || c.first.find ("Pforcedrelease") != std::string::npos || c.first.find ("Plinearenvelope") != std::string::npos || c.first.find ("Hrandgrouping") != std::string::npos
                 || c.first.find ("Enabled") != std::string::npos || c.first.find ("subenabled") != std::string::npos
@@ -445,7 +448,7 @@ jobs:
           mkdir -p plugin out
           cd plugin
           cat > Plugin.cpp <<'PL_EOF'
-          // J18 VST3: the standalone screens inside the plugin. Sound engine = ZynEngine.dll.
+          // J20 VST3: the standalone screens inside the plugin. Sound engine = ZynEngine.dll.
           #include <JuceHeader.h>
           #include <map>
           #include <cstring>
@@ -2491,6 +2494,190 @@ jobs:
               juce::TextButton button[numB];
           };
 
+          // Kit editor: up to 16 layers. A leading "!" means "use this address exactly".
+          class KitPage : public juce::Component
+          {
+              static constexpr int rows = 16, sw = 5, keys = 2;
+
+          public:
+              std::function<void (int)> edit;
+
+              KitPage (std::unique_ptr<ZynEngine>& e) : engine (e)
+              {
+                  setOpaque (true);
+                  static const char* label[sw] = { "On", "Mute", "ADD", "SUB", "PAD" };
+                  static const char* path[sw] = { "Penabled", "Pmuted", "Padenabled", "Psubenabled", "Ppadenabled" };
+                  mode.addItemList ({ "Kit mode off", "Multi (layers)", "Single (first match)" }, 1);
+                  mode.setSelectedId (1, juce::dontSendNotification);
+                  mode.onChange = [this] { if (engine) engine->setParam ("!/part0/Pkitmode", mode.getSelectedId() - 1); };
+                  addAndMakeVisible (mode);
+                  for (int r = 0; r < rows; ++r)
+                  {
+                      for (int i = 0; i < sw; ++i)
+                      {
+                          auto& b = button[r][i];
+                          b.setButtonText (label[i]);
+                          b.setToggleState (r == 0 && (i == 0 || i == 2), juce::dontSendNotification);
+                          const char* leaf = path[i];
+                          b.onClick = [this, r, i, leaf] { send (r, leaf, button[r][i].getToggleState() ? 1 : 0); };
+                          b.setEnabled (! (r == 0 && i == 0));
+                          addAndMakeVisible (b);
+                      }
+                      for (int k = 0; k < keys; ++k)
+                      {
+                          auto& s = key[r][k];
+                          s.setSliderStyle (juce::Slider::LinearBar);
+                          s.setRange (0.0, 127.0, 1.0);
+                          s.setValue (k == 0 ? 0 : 127, juce::dontSendNotification);
+                          s.onValueChange = [this, r, k] { send (r, k == 0 ? "Pminkey" : "Pmaxkey", (int) key[r][k].getValue()); };
+                          addAndMakeVisible (s);
+                      }
+                      go[r].setButtonText ("Edit layer " + juce::String (r + 1));
+                      go[r].onClick = [this, r] { if (edit) edit (r); };
+                      addAndMakeVisible (go[r]);
+                  }
+              }
+
+              void load (const std::map<juce::String, int>& saved)
+              {
+                  static const char* path[sw] = { "Penabled", "Pmuted", "Padenabled", "Psubenabled", "Ppadenabled" };
+                  int m = mode.getSelectedId() - 1;
+                  fetch (saved, "/part0/Pkitmode", m);
+                  mode.setSelectedId (m + 1, juce::dontSendNotification);
+                  for (int r = 0; r < rows; ++r)
+                  {
+                      const auto root = "/part0/kit" + juce::String (r) + "/";
+                      for (int i = 0; i < sw; ++i)
+                      {
+                          bool on = button[r][i].getToggleState();
+                          fetch (saved, root + path[i], on);
+                          button[r][i].setToggleState (on, juce::dontSendNotification);
+                      }
+                      for (int k = 0; k < keys; ++k)
+                      {
+                          int v = (int) key[r][k].getValue();
+                          fetch (saved, root + (k == 0 ? "Pminkey" : "Pmaxkey"), v);
+                          key[r][k].setValue (v, juce::dontSendNotification);
+                      }
+                  }
+              }
+
+              void setCurrent (int r)
+              {
+                  for (int i = 0; i < rows; ++i)
+                      go[i].setColour (juce::TextButton::buttonColourId, juce::Colour (i == r ? 0xff1fa86f : 0xff1c3a70));
+              }
+
+              void paint (juce::Graphics& g) override
+              {
+                  g.fillAll (juce::Colour (0xff101c48));
+                  g.setColour (juce::Colours::white);
+                  g.setFont (12.0f);
+                  g.drawText ("Choose Multi, tick On and ADD for a layer, then press its Edit button. Key range: lowest, highest.",
+                              230, 4, 700, 22, juce::Justification::left);
+              }
+
+              void resized() override
+              {
+                  mode.setBounds (12, 4, 200, 22);
+                  const int h = juce::jmax (16, (getHeight() - 32) / rows);
+                  for (int r = 0; r < rows; ++r)
+                  {
+                      const int y = 30 + r * h;
+                      go[r].setBounds (12, y, 130, h - 2);
+                      for (int i = 0; i < sw; ++i) button[r][i].setBounds (160 + i * 80, y, 76, h);
+                      for (int k = 0; k < keys; ++k) key[r][k].setBounds (580 + k * 190, y + 1, 180, h - 2);
+                  }
+              }
+
+          private:
+              void send (int r, const char* leaf, int value)
+              {
+                  if (engine) engine->setParam (("!/part0/kit" + juce::String (r) + "/" + leaf).toRawUTF8(), value);
+              }
+
+              std::unique_ptr<ZynEngine>& engine;
+              juce::ComboBox mode;
+              juce::ToggleButton button[rows][sw];
+              juce::Slider key[rows][keys];
+              juce::TextButton go[rows];
+          };
+
+          // MIDI controller response, playing mode and microtonal basics.
+          class CtrlPage : public juce::Component
+          {
+              struct C { const char* name; const char* path; int def, lo, hi; };
+              static constexpr int num = 20;
+              static const C* list()
+              {
+                  static const C c[num] = {
+                      {"Bend range","/part0/ctl/pitchwheel.bendrange",200,-6400,6400}, {"Mod depth","/part0/ctl/modwheel.depth",80,0,127},
+                      {"Cutoff dep.","/part0/ctl/filtercutoff.depth",64,0,127}, {"Reso dep.","/part0/ctl/filterq.depth",64,0,127},
+                      {"BW depth","/part0/ctl/bandwidth.depth",64,0,127}, {"Pan depth","/part0/ctl/panning.depth",64,0,64},
+                      {"Porta time","/part0/ctl/portamento.time",64,0,127}, {"Porta stretch","/part0/ctl/portamento.updowntimestretch",64,0,127},
+                      {"A note","/microtonal/PAnote",69,0,127}, {"Scale shift","/microtonal/Pscaleshift",64,0,127},
+                      {"Middle note","/microtonal/Pmiddlenote",60,0,127},
+                      {"Poly","/part0/Ppolymode",1,0,1}, {"Legato","/part0/Plegatomode",0,0,1}, {"Portamento","/part0/ctl/portamento.portamento",0,0,1},
+                      {"Sustain pedal","/part0/ctl/sustain.receive",1,0,1}, {"Volume CC","/part0/ctl/volume.receive",1,0,1},
+                      {"Expression","/part0/ctl/expression.receive",1,0,1}, {"Porta CC","/part0/ctl/portamento.receive",1,0,1},
+                      {"FM amp CC","/part0/ctl/fmamp.receive",1,0,1}, {"Microtonal","/microtonal/Penabled",0,0,1} };
+                  return c;
+              }
+
+          public:
+              CtrlPage (std::unique_ptr<ZynEngine>& e) : engine (e)
+              {
+                  setOpaque (true);
+                  for (int i = 0; i < num; ++i)
+                  {
+                      const C& c = list()[i];
+                      val[i] = c.def;
+                      auto& s = slider[i];
+                      s.setSliderStyle (c.hi == 1 ? juce::Slider::IncDecButtons : juce::Slider::RotaryHorizontalVerticalDrag);
+                      s.setTextBoxStyle (juce::Slider::TextBoxBelow, true, 56, 16);
+                      s.setRange (c.lo, c.hi, 1.0);
+                      s.setValue (c.def, juce::dontSendNotification);
+                      s.setWantsKeyboardFocus (false);
+                      s.onValueChange = [this, i] { val[i] = (int) slider[i].getValue(); if (engine) engine->setParam (list()[i].path, val[i]); };
+                      name[i].setText (c.name, juce::dontSendNotification);
+                      name[i].setJustificationType (juce::Justification::centred);
+                      addAndMakeVisible (s);
+                      addAndMakeVisible (name[i]);
+                  }
+              }
+
+              void load (const std::map<juce::String, int>& saved)
+              {
+                  for (int i = 0; i < num; ++i)
+                  {
+                      fetch (saved, list()[i].path, val[i]);
+                      slider[i].setValue (val[i], juce::dontSendNotification);
+                  }
+              }
+
+              void paint (juce::Graphics& g) override
+              {
+                  g.fillAll (juce::Colour (0xff101c48));
+                  g.setColour (juce::Colours::white);
+                  g.drawText ("Switches: 1 = on, 0 = off. To link a MIDI knob, use FL Studio's own controller linking.", 12, 372, 700, 18, juce::Justification::left);
+              }
+
+              void resized() override
+              {
+                  for (int i = 0; i < num; ++i)
+                  {
+                      const int x = 12 + (i % 11) * 86, y = 10 + (i < 11 ? 0 : 170);
+                      name[i].setBounds (x, y, 84, 18);
+                      slider[i].setBounds (x + 4, y + 20, 76, i < 11 ? 100 : 60);
+                  }
+              }
+
+          private:
+              std::unique_ptr<ZynEngine>& engine;
+              int val[num] = {};
+              juce::Slider slider[num];
+              juce::Label name[num];
+          };
           class ZynScreen : public juce::Component
           {
           public:
@@ -2573,6 +2760,15 @@ jobs:
                   addChildComponent (morePage);
                   addChildComponent (shapePage);
                   addChildComponent (resonPage);
+                  addChildComponent (kitPage);
+                  addChildComponent (ctrlPage);
+                  for (auto* b : { &kitTab, &ctrlTab })
+                  {
+                      b->setWantsKeyboardFocus (false);
+                      addAndMakeVisible (b);
+                  }
+                  kitTab.onClick  = [this] { showOnly (kitPage); };
+                  ctrlTab.onClick = [this] { showOnly (ctrlPage); };
                   for (auto* b : { &shapeTab, &resonTab })
                   {
                       b->setWantsKeyboardFocus (false);
@@ -2585,7 +2781,7 @@ jobs:
                   moreTab.setMouseClickGrabsKeyboardFocus (false);
                   addAndMakeVisible (moreTab);
                   moreTab.onClick = [this]
-                  { shapePage.setVisible (false); resonPage.setVisible (false);
+                  { kitPage.setVisible (false); ctrlPage.setVisible (false); shapePage.setVisible (false); resonPage.setVisible (false);
                       for (auto* p : { (juce::Component*) &voices, (juce::Component*) &oscil, (juce::Component*) &subPage, (juce::Component*) &padPage,
                                        (juce::Component*) &fxPage, (juce::Component*) &masterPage, (juce::Component*) &modPage })
                           p->setVisible (false);
@@ -2596,7 +2792,7 @@ jobs:
                   modTab.setMouseClickGrabsKeyboardFocus (false);
                   addAndMakeVisible (modTab);
                   modTab.onClick = [this]
-                  { shapePage.setVisible (false); resonPage.setVisible (false); morePage.setVisible (false);
+                  { kitPage.setVisible (false); ctrlPage.setVisible (false); shapePage.setVisible (false); resonPage.setVisible (false); morePage.setVisible (false);
                       for (auto* p : { (juce::Component*) &voices, (juce::Component*) &oscil, (juce::Component*) &subPage,
                                        (juce::Component*) &padPage, (juce::Component*) &fxPage, (juce::Component*) &masterPage })
                           p->setVisible (false);
@@ -2607,7 +2803,7 @@ jobs:
                   masterTab.setMouseClickGrabsKeyboardFocus (false);
                   addAndMakeVisible (masterTab);
                   masterTab.onClick = [this]
-                  { shapePage.setVisible (false); resonPage.setVisible (false); morePage.setVisible (false); modPage.setVisible (false);
+                  { kitPage.setVisible (false); ctrlPage.setVisible (false); shapePage.setVisible (false); resonPage.setVisible (false); morePage.setVisible (false); modPage.setVisible (false);
                       for (auto* p : { (juce::Component*) &voices, (juce::Component*) &oscil, (juce::Component*) &subPage,
                                        (juce::Component*) &padPage, (juce::Component*) &fxPage })
                           p->setVisible (false);
@@ -2617,21 +2813,21 @@ jobs:
                   fxTab.setWantsKeyboardFocus (false);
                   fxTab.setMouseClickGrabsKeyboardFocus (false);
                   addAndMakeVisible (fxTab);
-                  fxTab.onClick = [this] { shapePage.setVisible (false); resonPage.setVisible (false); morePage.setVisible (false); modPage.setVisible (false); masterPage.setVisible (false); voices.setVisible (false); oscil.setVisible (false); subPage.setVisible (false); padPage.setVisible (false); fxPage.setVisible (true); fxPage.toFront (false); };
+                  fxTab.onClick = [this] { kitPage.setVisible (false); ctrlPage.setVisible (false); shapePage.setVisible (false); resonPage.setVisible (false); morePage.setVisible (false); modPage.setVisible (false); masterPage.setVisible (false); voices.setVisible (false); oscil.setVisible (false); subPage.setVisible (false); padPage.setVisible (false); fxPage.setVisible (true); fxPage.toFront (false); };
                   padTab.setWantsKeyboardFocus (false);
                   padTab.setMouseClickGrabsKeyboardFocus (false);
                   addAndMakeVisible (padTab);
-                  padTab.onClick = [this] { shapePage.setVisible (false); resonPage.setVisible (false); morePage.setVisible (false); modPage.setVisible (false); masterPage.setVisible (false); fxPage.setVisible (false); voices.setVisible (false); oscil.setVisible (false); subPage.setVisible (false); padPage.setVisible (true); padPage.toFront (false); };
+                  padTab.onClick = [this] { kitPage.setVisible (false); ctrlPage.setVisible (false); shapePage.setVisible (false); resonPage.setVisible (false); morePage.setVisible (false); modPage.setVisible (false); masterPage.setVisible (false); fxPage.setVisible (false); voices.setVisible (false); oscil.setVisible (false); subPage.setVisible (false); padPage.setVisible (true); padPage.toFront (false); };
                   subTab.setWantsKeyboardFocus (false);
                   subTab.setMouseClickGrabsKeyboardFocus (false);
                   addAndMakeVisible (subTab);
-                  subTab.onClick = [this] { shapePage.setVisible (false); resonPage.setVisible (false); morePage.setVisible (false); modPage.setVisible (false); masterPage.setVisible (false); fxPage.setVisible (false); padPage.setVisible (false); voices.setVisible (false); oscil.setVisible (false); subPage.setVisible (true); subPage.toFront (false); };
+                  subTab.onClick = [this] { kitPage.setVisible (false); ctrlPage.setVisible (false); shapePage.setVisible (false); resonPage.setVisible (false); morePage.setVisible (false); modPage.setVisible (false); masterPage.setVisible (false); fxPage.setVisible (false); padPage.setVisible (false); voices.setVisible (false); oscil.setVisible (false); subPage.setVisible (true); subPage.toFront (false); };
                   oscilTab.setWantsKeyboardFocus (false);
                   oscilTab.setMouseClickGrabsKeyboardFocus (false);
                   addAndMakeVisible (oscilTab);
-                  globalTab.onClick = [this] { shapePage.setVisible (false); resonPage.setVisible (false); morePage.setVisible (false); modPage.setVisible (false); masterPage.setVisible (false); fxPage.setVisible (false); padPage.setVisible (false); subPage.setVisible (false); voices.setVisible (false); oscil.setVisible (false); };
-                  voiceTab.onClick  = [this] { shapePage.setVisible (false); resonPage.setVisible (false); morePage.setVisible (false); modPage.setVisible (false); masterPage.setVisible (false); fxPage.setVisible (false); padPage.setVisible (false); subPage.setVisible (false); oscil.setVisible (false); voices.setVisible (true); voices.toFront (false); };
-                  oscilTab.onClick  = [this] { shapePage.setVisible (false); resonPage.setVisible (false); morePage.setVisible (false); modPage.setVisible (false); masterPage.setVisible (false); fxPage.setVisible (false); padPage.setVisible (false); subPage.setVisible (false); voices.setVisible (false); oscil.setVisible (true); oscil.toFront (false); };
+                  globalTab.onClick = [this] { kitPage.setVisible (false); ctrlPage.setVisible (false); shapePage.setVisible (false); resonPage.setVisible (false); morePage.setVisible (false); modPage.setVisible (false); masterPage.setVisible (false); fxPage.setVisible (false); padPage.setVisible (false); subPage.setVisible (false); voices.setVisible (false); oscil.setVisible (false); };
+                  voiceTab.onClick  = [this] { kitPage.setVisible (false); ctrlPage.setVisible (false); shapePage.setVisible (false); resonPage.setVisible (false); morePage.setVisible (false); modPage.setVisible (false); masterPage.setVisible (false); fxPage.setVisible (false); padPage.setVisible (false); subPage.setVisible (false); oscil.setVisible (false); voices.setVisible (true); voices.toFront (false); };
+                  oscilTab.onClick  = [this] { kitPage.setVisible (false); ctrlPage.setVisible (false); shapePage.setVisible (false); resonPage.setVisible (false); morePage.setVisible (false); modPage.setVisible (false); masterPage.setVisible (false); fxPage.setVisible (false); padPage.setVisible (false); subPage.setVisible (false); voices.setVisible (false); oscil.setVisible (true); oscil.toFront (false); };
                   const char* titles[] = { "AMPLITUDE", "FREQUENCY  (and Part)", "FILTER" };
                   for (int i = 0; i < 3; ++i)
                   {
@@ -2643,7 +2839,7 @@ jobs:
                   status.setColour (juce::Label::textColourId, juce::Colour (0xff1fd18a));
                   setSize (980, 580);
 
-                  status.setText ("ZYNNM XT J18", juce::dontSendNotification);
+                  status.setText ("ZYNNM XT J20", juce::dontSendNotification);
                   setSize (980, 580);
               }
 
@@ -2661,6 +2857,13 @@ jobs:
                   morePage.load (saved);
                   shapePage.load (saved);
                   resonPage.load (saved);
+                  ctrlPage.load (saved);
+                  for (size_t i = 0; i < knobs.size(); ++i)   // used by layers 2 to 16
+                  {
+                      int v = -100000;
+                      fetch (saved, specs[i].path, v);
+                      if (v != -100000) knobs[i]->show (v);
+                  }
                   int v = filterType.getSelectedId() - 1;
                   fetch (saved, ADG "GlobalFilter/Ptype", v);
                   filterType.setSelectedId (v + 1, juce::dontSendNotification);
@@ -2686,12 +2889,19 @@ jobs:
               {
                   for (auto* p : { (juce::Component*) &voices, (juce::Component*) &oscil, (juce::Component*) &subPage, (juce::Component*) &padPage,
                                    (juce::Component*) &fxPage, (juce::Component*) &masterPage, (juce::Component*) &modPage,
-                                   (juce::Component*) &morePage, (juce::Component*) &shapePage, (juce::Component*) &resonPage })
+                                   (juce::Component*) &morePage, (juce::Component*) &shapePage, (juce::Component*) &resonPage,
+                               (juce::Component*) &kitPage, (juce::Component*) &ctrlPage })
                       p->setVisible (false);
                   page.setVisible (true);
                   page.toFront (false);
               }
               void setWaveSource (std::function<bool (int, float*)> f) { shapePage.source = std::move (f); }
+              void showKit (std::function<void (int)> edit, int current, const std::map<juce::String, int>& all)
+              {
+                  kitPage.edit = std::move (edit);
+                  kitPage.setCurrent (current);
+                  kitPage.load (all);
+              }
               void showKnob (size_t i, int v) { knobs[i]->show (v); }   // follow FL automation
 
               void resized() override
@@ -2735,6 +2945,13 @@ jobs:
                   shapeTab.setBounds (768, 8, 80, 24);
                   resonTab.setBounds (852, 8, 80, 24);
                   status.setVisible (false);
+                  kitPage.setBounds (voices.getBounds());
+                  ctrlPage.setBounds (voices.getBounds());
+                  {
+                      juce::Button* tabs[] = { &globalTab, &voiceTab, &oscilTab, &subTab, &padTab, &fxTab, &masterTab,
+                                               &modTab, &moreTab, &shapeTab, &resonTab, &kitTab, &ctrlTab };
+                      for (int i = 0; i < 13; ++i) tabs[i]->setBounds (4 + i * 75, 8, 72, 24);
+                  }
                   moreTab.setBounds (684, 8, 80, 24);
                   modTab.setBounds (598, 8, 80, 24);
                   masterTab.setBounds (512, 8, 80, 24);
@@ -2767,6 +2984,9 @@ jobs:
               MorePage morePage { engine };
               ShapePage shapePage { engine };
               ResonPage resonPage { engine };
+              KitPage kitPage { engine };
+              CtrlPage ctrlPage { engine };
+              juce::TextButton kitTab { "KIT" }, ctrlTab { "CTRL" };
               juce::TextButton shapeTab { "SHAPE" }, resonTab { "RESON" };
               juce::TextButton moreTab { "MORE" };
               juce::TextButton modTab { "MOD" };
@@ -2827,7 +3047,7 @@ jobs:
                   midi    = reinterpret_cast<decltype (midi)>    (dll->getFunction ("zyn_midi"));
                   wave = reinterpret_cast<decltype (wave)> (dll->getFunction ("zyn_wave"));
                   ok = wave && logInit && create && destroy && render && set && midi;
-                  if (ok) logInit (juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("zynnm-j18-log.txt").getFullPathName().toRawUTF8());
+                  if (ok) logInit (juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("zynnm-j20-log.txt").getFullPathName().toRawUTF8());
               }
           };
 
@@ -2940,6 +3160,12 @@ jobs:
               }
               void fromScreen (const char* path, int value)
               {
+                  juce::String target (path);
+                  if (target.startsWithChar ('!'))
+                      target = target.substring (1);                     // the kit page names its layer itself
+                  else if (kit != 0 && target.startsWith ("/part0/kit0/"))
+                      target = "/part0/kit" + juce::String (kit) + "/" + target.substring (12);
+                  path = target.toRawUTF8();
                   if (value == -100000)   // the screen asks us to forget an old saved setting
                   {
                       const juce::ScopedLock sl (lock);
@@ -2956,6 +3182,8 @@ jobs:
 
               friend class ZynEditor;
               juce::CriticalSection lock;
+              int kit = 0;                       // layer shown on the screens
+              std::atomic<bool> rebuild { false };
               std::atomic<bool> reload { false };
               std::map<juce::String, int> extra;
               juce::MidiKeyboardState keyState;
@@ -2974,11 +3202,7 @@ jobs:
           public:
               ZynEditor (ZynPlugin& p) : juce::AudioProcessorEditor (p), plugin (p)
               {
-                  if (! plugin.screen)
-                      plugin.screen = std::make_unique<ZynScreen> (plugin.keyState,
-                          [&p] (const char* path, int v) { p.fromScreen (path, v); });
-                  addAndMakeVisible (*plugin.screen);
-                  plugin.screen->setWaveSource ([&p] (int s, float* o) { return p.wave (s, o); });
+                  makeScreen();
                   setSize (980, 580);
                   restoreScreen();
                   timerCallback();
@@ -2987,6 +3211,14 @@ jobs:
               ~ZynEditor() override { removeChildComponent (plugin.screen.get()); }
 
           private:
+              void makeScreen()
+              {
+                  if (! plugin.screen)
+                      plugin.screen = std::make_unique<ZynScreen> (plugin.keyState,
+                          [this] (const char* path, int v) { plugin.fromScreen (path, v); });
+                  addAndMakeVisible (*plugin.screen);
+                  plugin.screen->setWaveSource ([this] (int s, float* o) { return plugin.wave (s, o); });
+              }
               void restoreScreen()
               {
                   std::map<juce::String, int> copy;
@@ -2994,14 +3226,31 @@ jobs:
                       const juce::ScopedLock sl (plugin.lock);
                       copy = plugin.extra;
                   }
-                  plugin.screen->restore (copy);
+                  std::map<juce::String, int> view;   // show the chosen layer as if it were the first
+                  for (const auto& s : copy)
+                  {
+                      if (! s.first.startsWith ("/part0/kit"))  { view[s.first] = s.second; continue; }
+                      if (s.first.substring (10).getIntValue() != plugin.kit) continue;
+                      view["/part0/kit0/" + s.first.substring (10).fromFirstOccurrenceOf ("/", false, false)] = s.second;
+                  }
+                  plugin.screen->restore (view);
+                  plugin.screen->showKit ([this] (int r) { plugin.kit = r; plugin.rebuild = true; }, plugin.kit, copy);
               }
 
               void timerCallback() override
               {
+                  if (plugin.rebuild.exchange (false))   // another layer was chosen: start with fresh screens
+                  {
+                      removeChildComponent (plugin.screen.get());
+                      plugin.screen.reset();
+                      makeScreen();
+                      plugin.screen->setSize (980, 580);
+                      restoreScreen();
+                  }
                   if (plugin.reload.exchange (false)) restoreScreen();
                   for (size_t i = 0; i < plugin.params.size(); ++i)
-                      plugin.screen->showKnob (i, plugin.params[i]->get());
+                      if (plugin.kit == 0 || ! juce::String (specs[i].path).startsWith ("/part0/kit0/"))
+                          plugin.screen->showKnob (i, plugin.params[i]->get());
               }
               ZynPlugin& plugin;
           };
@@ -3036,5 +3285,5 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: zynnm-xt-j18-vst3
+          name: zynnm-xt-j20-vst3
           path: out/

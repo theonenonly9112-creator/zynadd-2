@@ -319,6 +319,7 @@ jobs:
 
           void ZynEngine::setParam (const char* path, int value)
           {
+              zynLog ((std::string ("set ") + path + " = " + std::to_string (value)).c_str());
               std::lock_guard<std::mutex> lock (impl->queueLock);
               impl->queue[path] = value;
           }
@@ -830,6 +831,8 @@ jobs:
               static constexpr int num = 32;
 
           public:
+              std::function<void (int, int)> openShaping;
+
               OscilPage (std::unique_ptr<ZynEngine>& e) : engine (e)
               {
                   setOpaque (true);
@@ -876,6 +879,9 @@ jobs:
                       c->setMouseClickGrabsKeyboardFocus (false);
                       addAndMakeVisible (c);
                   }
+                  shaping.setWantsKeyboardFocus (false);
+                  shaping.onClick = [this] { if (openShaping) openShaping (voice.getSelectedId(), part.getSelectedId()); };
+                  addAndMakeVisible (shaping);
                   show();
               }
 
@@ -909,6 +915,7 @@ jobs:
               {
                   voice.setBounds (12, 10, 120, 26);
                   part.setBounds (660, 10, 170, 26);
+                  shaping.setBounds (842, 10, 126, 26);
                   shape.setBounds (146, 10, 134, 26);
                   shapePar.setBounds (390, 10, 240, 26);
                   for (int h = 0; h < num; ++h)
@@ -961,6 +968,7 @@ jobs:
               std::unique_ptr<ZynEngine>& engine;
               int base[16] = {}, par[16] = {}, mag[16][num] = {}, phase[16][num] = {};
               juce::ComboBox voice, shape, part;
+              juce::TextButton shaping { "SHAPING >" };
               juce::Slider shapePar, magS[num], phaseS[num];
           };
 
@@ -2155,6 +2163,15 @@ jobs:
           public:
               std::function<bool (int, float*)> source;
 
+              std::function<void()> goBack;
+              void choose (int v, int p)
+              {
+                  voice.setSelectedId (v, juce::dontSendNotification);
+                  part.setSelectedId (p, juce::dontSendNotification);
+                  have = false;
+                  show();
+              }
+
               ShapePage (std::unique_ptr<ZynEngine>& e) : engine (e)
               {
                   setOpaque (true);
@@ -2195,6 +2212,9 @@ jobs:
                           addAndMakeVisible (s);
                       }
                   }
+                  back.setWantsKeyboardFocus (false);
+                  back.onClick = [this] { if (goBack) goBack(); };
+                  addAndMakeVisible (back);
                   show();
                   startTimerHz (5);
               }
@@ -2232,6 +2252,7 @@ jobs:
               {
                   voice.setBounds (12, 8, 130, 24);
                   part.setBounds (156, 8, 170, 24);
+                  back.setBounds (842, 8, 126, 24);
                   for (int i = 0; i < 4; ++i)
                   {
                       name[i].setBounds (12 + i * 240, 196, 220, 18);
@@ -2279,6 +2300,7 @@ jobs:
               float pic[256] = {};
               bool have = false;
               juce::ComboBox voice, part, menu[num];
+              juce::TextButton back { "< OSCIL" };
               juce::Slider knob[num];
               juce::Label name[num];
           };
@@ -2769,13 +2791,14 @@ jobs:
                   }
                   kitTab.onClick  = [this] { showOnly (kitPage); };
                   ctrlTab.onClick = [this] { showOnly (ctrlPage); };
-                  for (auto* b : { &shapeTab, &resonTab })
+                  for (auto* b : { &resonTab })
                   {
                       b->setWantsKeyboardFocus (false);
                       b->setMouseClickGrabsKeyboardFocus (false);
                       addAndMakeVisible (b);
                   }
-                  shapeTab.onClick = [this] { showOnly (shapePage); };
+                  oscil.openShaping = [this] (int v, int p) { shapePage.choose (v, p); showOnly (shapePage); };
+                  shapePage.goBack = [this] { showOnly (oscil); };
                   resonTab.onClick = [this] { showOnly (resonPage); };
                   moreTab.setWantsKeyboardFocus (false);
                   moreTab.setMouseClickGrabsKeyboardFocus (false);
@@ -2930,9 +2953,6 @@ jobs:
                   toggle[1].setBounds (bar);
                   keyboard.setBounds (r.reduced (8));
                   voices.setBounds (0, title[0].getY(), getWidth(), keyboard.getY() - title[0].getY());
-                  globalTab.setBounds (8, 8, 80, 24);
-                  voiceTab.setBounds (92, 8, 80, 24);
-                  oscilTab.setBounds (176, 8, 80, 24);
                   oscil.setBounds (voices.getBounds());
                   subPage.setBounds (voices.getBounds());
                   padPage.setBounds (voices.getBounds());
@@ -2942,22 +2962,14 @@ jobs:
                   morePage.setBounds (voices.getBounds());
                   shapePage.setBounds (voices.getBounds());
                   resonPage.setBounds (voices.getBounds());
-                  shapeTab.setBounds (768, 8, 80, 24);
-                  resonTab.setBounds (852, 8, 80, 24);
                   status.setVisible (false);
                   kitPage.setBounds (voices.getBounds());
                   ctrlPage.setBounds (voices.getBounds());
                   {
                       juce::Button* tabs[] = { &globalTab, &voiceTab, &oscilTab, &subTab, &padTab, &fxTab, &masterTab,
-                                               &modTab, &moreTab, &shapeTab, &resonTab, &kitTab, &ctrlTab };
-                      for (int i = 0; i < 13; ++i) tabs[i]->setBounds (4 + i * 75, 8, 72, 24);
+                                               &modTab, &moreTab, &resonTab, &kitTab, &ctrlTab };
+                      for (int i = 0; i < 12; ++i) tabs[i]->setBounds (4 + i * 81, 8, 78, 24);
                   }
-                  moreTab.setBounds (684, 8, 80, 24);
-                  modTab.setBounds (598, 8, 80, 24);
-                  masterTab.setBounds (512, 8, 80, 24);
-                  fxTab.setBounds (428, 8, 80, 24);
-                  padTab.setBounds (344, 8, 80, 24);
-                  subTab.setBounds (260, 8, 80, 24);
                   status.setBounds (772, 0, getWidth() - 780, status.getBottom());
               }
 
@@ -2987,7 +2999,7 @@ jobs:
               KitPage kitPage { engine };
               CtrlPage ctrlPage { engine };
               juce::TextButton kitTab { "KIT" }, ctrlTab { "CTRL" };
-              juce::TextButton shapeTab { "SHAPE" }, resonTab { "RESON" };
+              juce::TextButton resonTab { "RESON" };
               juce::TextButton moreTab { "MORE" };
               juce::TextButton modTab { "MOD" };
               juce::TextButton masterTab { "GLOBAL" };
@@ -3047,7 +3059,7 @@ jobs:
                   midi    = reinterpret_cast<decltype (midi)>    (dll->getFunction ("zyn_midi"));
                   wave = reinterpret_cast<decltype (wave)> (dll->getFunction ("zyn_wave"));
                   ok = wave && logInit && create && destroy && render && set && midi;
-                  if (ok) logInit (juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("zynnm-j20-log.txt").getFullPathName().toRawUTF8());
+                  if (ok) logInit (juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("zynnm-j20b-log.txt").getFullPathName().toRawUTF8());
               }
           };
 
@@ -3285,5 +3297,5 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: zynnm-xt-j20-vst3
+          name: zynnm-xt-j20b-vst3
           path: out/

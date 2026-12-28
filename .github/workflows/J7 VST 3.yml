@@ -572,6 +572,7 @@ jobs:
           // J20 VST3: the standalone screens inside the plugin. Sound engine = ZynEngine.dll.
           #include <JuceHeader.h>
           #include <map>
+          #include <set>
           #include <array>
           #include <vector>
           #include <cstring>
@@ -3831,5 +3832,5 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: zynnm-xt-j22-vst3
+          name: zynnm-xt-j22b-vst3
           path: out/

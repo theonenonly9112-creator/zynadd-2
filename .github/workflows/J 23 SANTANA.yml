@@ -1,4 +1,4 @@
-name: ZYNNM XT J23 (VST3, Windows 32-bit)
+name: ZYNNM XT J23 fix1 (VST3, Windows 32-bit)
 
 # J6 = VST3: engine DLL (MinGW) + plugin shell (MSVC).
 # Opens a JUCE window that plays the ZynAddSubFX sound engine.
@@ -96,6 +96,25 @@ jobs:
           print("patched", p)
           PATCHEOF
           python3 patch_mw.py zynaddsubfx-3.0.3/src/Misc/MiddleWare.cpp
+          # Crash fix: our plugin never starts the engine's audio-driver layer (Nio),
+          # so loading a saved sound (.xmz) wrote through two empty pointers.
+          cat > patch_nio.py <<'PATCHEOF'
+          import sys
+          p = sys.argv[1]
+          s = open(p, 'rb').read()
+          changed = 0
+          for name in (b'in', b'out'):
+              old = name + b'->setMaster(master);'
+              start = s.find(b'void Nio::masterSwap(Master *master)')
+              at = s.find(old, start)
+              if start < 0 or at < 0:
+                  print("PATCH DID NOT APPLY: Nio::masterSwap not found"); sys.exit(1)
+              s = s[:at] + b'if(' + name + b') ' + s[at:]
+              changed += 1
+          open(p, 'wb').write(s)
+          print("patched", p, changed)
+          PATCHEOF
+          python3 patch_nio.py zynaddsubfx-3.0.3/src/Nio/Nio.cpp
       - name: Add extra effects (only if their files are in the repository)
         run: |
           if [ -f add_effects.py ]; then python3 add_effects.py; fi
@@ -192,5 +211,5 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: zynnm-xt-j23-vst3
+          name: zynnm-xt-j23-fix1-vst3
           path: out/

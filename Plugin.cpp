@@ -1,0 +1,16 @@
+// ZYNNM XT plugin. The code lives in the headers below; keep this order,
+// because later files use what earlier ones define.
+#include "UiCommon.h"
+#include "UiKeyboard.h"
+#include "UiKnobs.h"
+#include "UiVoicePages.h"
+#include "UiSynthPages.h"
+#include "UiFxPages.h"
+#include "UiGlobalPages.h"
+#include "UiShapePages.h"
+#include "UiPresetPage.h"
+#include "UiSeqPage.h"
+#include "UiLfoPage.h"
+#include "UiScreen.h"
+#include "PluginProcessor.h"
+#include "PluginEditor.h"

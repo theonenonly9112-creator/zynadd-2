@@ -1,4 +1,4 @@
-name: ZYNNM XT J23 fix1 (VST3, Windows 32-bit)
+name: ZYNNM XT J24 (Arp + Seq + Sympathetic, VST3, Windows 32-bit)
 
 # J6 = VST3: engine DLL (MinGW) + plugin shell (MSVC).
 # Opens a JUCE window that plays the ZynAddSubFX sound engine.
@@ -146,6 +146,8 @@ jobs:
           cd engine-dll
           cp ../ZynEngine.h .
           cp ../ZynEngine.cpp .
+          cp ../ZynArp.h .
+          cp ../ZynSeq.h .
           cp ../capi.cpp .
           cat > CMakeLists.txt <<'CM_EOF'
           cmake_minimum_required(VERSION 3.15)
@@ -211,5 +213,5 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: zynnm-xt-j23-fix1-vst3
+          name: zynnm-xt-j24-vst3
           path: out/

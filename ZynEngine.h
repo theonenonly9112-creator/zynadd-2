@@ -15,8 +15,14 @@ public:
     // Make n samples of stereo sound.
     void render (float* left, float* right, int numSamples);
 
-    // Change one engine setting, e.g. "/part0/Pvolume". Safe to call from the screen.
+    // Change one engine setting, e.g. "/part0/Pvolume", "Pseq_enabled", "Parp_enabled".
+    // Safe to call from the screen.
     void setParam (const char* path, int value);
+    // Update host tempo (BPM) for ZynArp and ZynSeq. Safe to call from the audio thread.
+    void setBpm (double bpm);
+    // Current sequencer step (0..31) and arpeggiator index (-1 when idle). Safe from UI thread.
+    int  seqStep() const;
+    int  arpIndex() const;
     // Picture of an oscillator (slot 0-7 voice, 8-15 modulator), 256 points. Never waits.
     bool wave (int slot, float* out);
     // Presets. The engine's own thread does the work; only save() waits, briefly.

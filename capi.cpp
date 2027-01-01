@@ -54,16 +54,21 @@ API void* zyn_create (int rate, int buffer)                { try { return new Zy
 API void zyn_destroy (void* e)                             { delete static_cast<ZynEngine*> (e); }
 API void zyn_render (void* e, float* l, float* r, int n)   { static_cast<ZynEngine*> (e)->render (l, r, n); }
 API void zyn_set (void* e, const char* path, int v)        { static_cast<ZynEngine*> (e)->setParam (path, v); }
+API void zyn_set_bpm (void* e, double bpm)                 { static_cast<ZynEngine*> (e)->setBpm (bpm); }
+API int  zyn_seq_step (void* e)                            { return static_cast<ZynEngine*> (e)->seqStep(); }
+API int  zyn_arp_index (void* e)                           { return static_cast<ZynEngine*> (e)->arpIndex(); }
 API void zyn_midi (void* e, const unsigned char* d, int n) { static_cast<ZynEngine*> (e)->midi (d, n); }
 API int zyn_wave (void* e, int slot, float* out) { return static_cast<ZynEngine*> (e)->wave (slot, out) ? 1 : 0; }
 API void zyn_load (void* e, const char* f)    { static_cast<ZynEngine*> (e)->load (f); }
 API int zyn_save (void* e, const char* f)     { return static_cast<ZynEngine*> (e)->save (f) ? 1 : 0; }
 API void zyn_query (void* e, const char* p)   { static_cast<ZynEngine*> (e)->query (p); }
 API int zyn_result (void* e, char* o, int n)  { return static_cast<ZynEngine*> (e)->result (o, n); }
-// 12 effect types when the extra effect files were added to the engine, otherwise 8.
+// 13 when Sympathetic is built in, 12 with J23 effects (Satana..ZynMultiComp), otherwise 8.
 API int zyn_fx_count()
 {
-#if __has_include("Effects/Satana.h")
+#if __has_include("Effects/Sympathetic.h")
+    return 13;
+#elif __has_include("Effects/Satana.h")
     return 12;
 #else
     return 8;

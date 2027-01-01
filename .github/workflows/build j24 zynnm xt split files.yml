@@ -1,0 +1,219 @@
+name: ZYNNM XT J24 (Arp + Seq + Sympathetic, VST3, Windows 32-bit)
+
+# J6 = VST3: engine DLL (MinGW) + plugin shell (MSVC).
+# Opens a JUCE window that plays the ZynAddSubFX sound engine.
+# Needs zynaddsubfx-3.0.3-bluegreen-theme.tar.bz2 in the repository root (same file as stage 23).
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW32
+          update: true
+          suppress-deprecation-warnings: msystem-mingw32
+          install: >-
+            base-devel
+            git
+            curl
+            tar
+            bzip2
+            zip
+            python
+            mingw-w64-i686-toolchain
+            mingw-w64-i686-cmake
+            mingw-w64-i686-ninja
+            mingw-w64-i686-zlib
+            mingw-w64-i686-pkgconf
+      - name: Build fftw
+        run: |
+          mkdir -p $HOME/deps && cd $HOME/deps
+          curl -fLO https://www.fftw.org/fftw-3.3.10.tar.gz
+          tar xzf fftw-3.3.10.tar.gz && cd fftw-3.3.10
+          ./configure --prefix=/mingw32 --enable-shared --enable-static --with-our-malloc --disable-fortran
+          make -j5 && make install
+      - name: Build mxml
+        run: |
+          cd $HOME/deps
+          curl -fLO https://github.com/michaelrsweet/mxml/releases/download/v2.12/mxml-2.12.tar.gz
+          tar xzf mxml-2.12.tar.gz && cd mxml-2.12
+          CFLAGS="-include io.h -Wno-error=implicit-function-declaration" ./configure --prefix=/mingw32 --disable-shared
+          make libmxml.a
+          cp mxml.h /mingw32/include/
+          cp libmxml.a /mingw32/lib/
+          mkdir -p /mingw32/lib/pkgconfig
+          cat > /mingw32/lib/pkgconfig/mxml.pc <<PCEOF
+          prefix=/mingw32
+          libdir=\${prefix}/lib
+          includedir=\${prefix}/include
+          Name: mxml
+          Description: Mini-XML library
+          Version: 2.12
+          Libs: -L\${libdir} -lmxml
+          Cflags: -I\${includedir}
+          PCEOF
+      - name: Build liblo
+        env:
+          CFLAGS: -O2 -Wno-error=implicit-function-declaration -Wno-error=int-conversion
+        run: |
+          cd $HOME/deps
+          curl -fLO https://github.com/radarsat1/liblo/releases/download/0.32/liblo-0.32.tar.gz
+          tar xzf liblo-0.32.tar.gz && cd liblo-0.32
+          ./configure --prefix=/mingw32 --enable-shared --enable-static --disable-tests --disable-examples --disable-tools
+          make -j5 && make install
+      - name: Get JUCE 6.0.8
+        run: |
+          git clone --depth 1 --branch 6.0.8 https://github.com/juce-framework/JUCE.git $HOME/JUCE
+          ls $HOME/JUCE | head -20
+      - name: Unpack engine source and remove its network port
+        run: |
+          tar xjf zynaddsubfx-3.0.3-bluegreen-theme.tar.bz2
+          cat > patch_mw.py <<'PATCHEOF'
+          import sys
+          p = sys.argv[1]
+          s = open(p, encoding='utf-8').read()
+          old = """    if(preferrred_port != -1)
+                  server = lo_server_new_with_proto(to_s(preferrred_port).c_str(),
+                                                    LO_UDP, liblo_error_cb);
+              else
+                  server = lo_server_new_with_proto(NULL, LO_UDP, liblo_error_cb);
+          """
+          new = """    (void)preferrred_port;
+              server = NULL; /* ZYNNM XT: no UDP port is opened, so no firewall prompt */
+          """
+          if old not in s:
+              print("PATCH DID NOT APPLY: MiddleWare.cpp server block not found"); sys.exit(1)
+          open(p, 'w', encoding='utf-8').write(s.replace(old, new, 1))
+          print("patched", p)
+          PATCHEOF
+          python3 patch_mw.py zynaddsubfx-3.0.3/src/Misc/MiddleWare.cpp
+          # Crash fix: our plugin never starts the engine's audio-driver layer (Nio),
+          # so loading a saved sound (.xmz) wrote through two empty pointers.
+          cat > patch_nio.py <<'PATCHEOF'
+          import sys
+          p = sys.argv[1]
+          s = open(p, 'rb').read()
+          changed = 0
+          for name in (b'in', b'out'):
+              old = name + b'->setMaster(master);'
+              start = s.find(b'void Nio::masterSwap(Master *master)')
+              at = s.find(old, start)
+              if start < 0 or at < 0:
+                  print("PATCH DID NOT APPLY: Nio::masterSwap not found"); sys.exit(1)
+              s = s[:at] + b'if(' + name + b') ' + s[at:]
+              changed += 1
+          open(p, 'wb').write(s)
+          print("patched", p, changed)
+          PATCHEOF
+          python3 patch_nio.py zynaddsubfx-3.0.3/src/Nio/Nio.cpp
+      - name: Add extra effects (only if their files are in the repository)
+        run: |
+          if [ -f add_effects.py ]; then python3 add_effects.py; fi
+      - name: Build the sound engine (no screen)
+        run: |
+          cd zynaddsubfx-3.0.3
+          mkdir build-engine && cd build-engine
+          cmake .. -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+            -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
+            -DCMAKE_CXX_FLAGS="-include cstdint -fno-omit-frame-pointer -mstackrealign -D_WIN32_WINNT=0x0601 -DWINVER=0x0601" \
+            -DCMAKE_C_FLAGS="-fno-omit-frame-pointer -mstackrealign -D_WIN32_WINNT=0x0601 -DWINVER=0x0601" \
+            -DGuiModule=off -DCompileTests=OFF -DPaEnable=OFF \
+            -DJackEnable=OFF -DAlsaEnable=OFF -DOssEnable=OFF > ../../engine-cmake.log 2>&1 || (tail -n 40 ../../engine-cmake.log; exit 1)
+          set +e
+          ninja -k 0 zynaddsubfx_core zynaddsubfx_nio zynaddsubfx_gui_bridge > ../../engine-build.log 2>&1
+          STATUS=$?
+          echo "================ ENGINE ERROR SUMMARY ================"
+          grep -n -E "error:|FAILED:|undefined reference|fatal error" ../../engine-build.log | head -40
+          echo "================ LAST 15 LINES ================"
+          tail -n 15 ../../engine-build.log
+          echo "ninja exit code: $STATUS"
+          exit $STATUS
+      - name: Build ZynEngine.dll (MinGW)
+        run: |
+          set -o pipefail
+          set -e
+          mkdir -p engine-dll out
+          cd engine-dll
+          cp ../ZynEngine.h .
+          cp ../ZynEngine.cpp .
+          cp ../ZynArp.h .
+          cp ../ZynSeq.h .
+          cp ../capi.cpp .
+          cat > CMakeLists.txt <<'CM_EOF'
+          cmake_minimum_required(VERSION 3.15)
+          project(ZynEngineDll CXX)
+          set(CMAKE_CXX_STANDARD 14)
+          add_library(ZynEngine SHARED ZynEngine.cpp capi.cpp)
+          set_target_properties(ZynEngine PROPERTIES PREFIX "")
+          target_compile_definitions(ZynEngine PRIVATE ${ZYN_DEFS})
+          target_include_directories(ZynEngine PRIVATE "${ZYN_ROOT}/src" "${ZYN_BUILD}/src" "${ZYN_ROOT}/rtosc/include")
+          target_link_libraries(ZynEngine PRIVATE -Wl,--start-group ${ZYN_LIBS} -Wl,--end-group
+              ${MINGW_PREFIX}/lib/libfftw3.a ${MINGW_PREFIX}/lib/libmxml.a ${MINGW_PREFIX}/lib/liblo.a ${MINGW_PREFIX}/lib/libz.a
+              ws2_32 iphlpapi winmm ole32 uuid shlwapi psapi dbghelp winpthread)
+          target_link_options(ZynEngine PRIVATE -static -static-libgcc -static-libstdc++ -mstackrealign "-Wl,--entry=_ZynEntry@12")
+          CM_EOF
+          cd ..
+          ROOT=$(cygpath -m "$PWD")
+          ENG="$ROOT/zynaddsubfx-3.0.3/build-engine"
+          ZYN_LIBS=$(find "$ENG" -name '*.a' -exec cygpath -m {} \; | sort | tr '\n' ';')
+          ZYN_DEFS=$(python3 - <<'DEF_EOF'
+          import json, re
+          cc = json.load(open("zynaddsubfx-3.0.3/build-engine/compile_commands.json"))
+          cmd = next(e["command"] for e in cc if e["file"].endswith("Master.cpp"))
+          print(";".join(sorted({t[2:] for t in cmd.split() if re.fullmatch(r"-D[A-Za-z_0-9]+(=[A-Za-z_0-9]+)?", t)})))
+          DEF_EOF
+          )
+          cmake -S engine-dll -B build-dll -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+            -DCMAKE_CXX_FLAGS="-include cstdint -mstackrealign -D_WIN32_WINNT=0x0601 -DWINVER=0x0601" \
+            -DZYN_ROOT="$ROOT/zynaddsubfx-3.0.3" -DZYN_BUILD="$ENG" -DZYN_LIBS="$ZYN_LIBS" -DZYN_DEFS="$ZYN_DEFS" \
+            -DMINGW_PREFIX=$(cygpath -m /mingw32) 2>&1 | tee out/dll-cmake.log
+          ninja -C build-dll 2>&1 | tee out/dll-build.log
+          cp build-dll/ZynEngine.dll out/
+          objdump -p out/ZynEngine.dll | grep "DLL Name" | tee out/dlls-needed.txt
+      - name: Build the VST3 (MSVC)
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p plugin out
+          cd plugin
+          cp ../Plugin.cpp .
+          cp ../ZynLfo.h .
+          cp ../Ui*.h ../Plugin*.h .
+          cat > CMakeLists.txt <<'CM_EOF'
+          cmake_minimum_required(VERSION 3.15)
+          set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded")
+          project(ZynVst VERSION 0.0.6 LANGUAGES C CXX)
+          set(CMAKE_CXX_STANDARD 14)
+          add_subdirectory("${JUCE_DIR}" juce)
+          juce_add_plugin(ZynVst PRODUCT_NAME "ZYNNM XT" COMPANY_NAME "ZYNNM"
+              PLUGIN_MANUFACTURER_CODE Znnm PLUGIN_CODE Zxt6 FORMATS VST3
+              IS_SYNTH TRUE NEEDS_MIDI_INPUT TRUE COPY_PLUGIN_AFTER_BUILD FALSE)
+          juce_generate_juce_header(ZynVst)
+          target_sources(ZynVst PRIVATE Plugin.cpp)
+          target_compile_definitions(ZynVst PUBLIC JUCE_VST3_CAN_REPLACE_VST2=0 JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0
+              JUCE_USE_DIRECTWRITE=0 _WIN32_WINNT=0x0601 WINVER=0x0601)
+          target_link_libraries(ZynVst PRIVATE juce::juce_audio_processors)
+          CM_EOF
+          cd ..
+          git clone --depth 1 --branch 6.0.8 https://github.com/juce-framework/JUCE.git juce-msvc
+          cmake -S plugin -B build-plugin -G "Visual Studio 17 2022" -A Win32 -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+            -DJUCE_DIR="$(pwd -W)/juce-msvc" 2>&1 | tee out/vst-cmake.log
+          cmake --build build-plugin --config Release 2>&1 | tee out/vst-build.log
+          PLUGIN=$(find build-plugin -type f -name '*.vst3' | head -n 1)
+          test -n "$PLUGIN"
+          cp "$PLUGIN" "out/ZYNNM-XT.vst3"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: zynnm-xt-j24-vst3
+          path: out/

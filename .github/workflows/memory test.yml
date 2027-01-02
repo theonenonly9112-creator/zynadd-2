@@ -62,6 +62,22 @@ jobs:
           print("patched", p, changed)
           PATCHEOF
           python3 patch_nio.py zynaddsubfx-3.0.3/src/Nio/Nio.cpp
+          # Crash fix (found by the memory test): tell the plugin about the new sound
+          # BEFORE it renders, so a second load can't leave it playing a freed one.
+          cat > patch_master.py <<'PATCHEOF'
+          import sys, re
+          p = sys.argv[1]
+          s = open(p, 'rb').read()
+          render = rb'([ \t]*if\(!offline\)\r?\n[ \t]*new_master->AudioOut\(outl, outr\);\r?\n)'
+          notify = (rb'([ \t]*if\(nio\)\r?\n[ \t]*Nio::masterSwap\(new_master\);\r?\n'
+                    rb'[ \t]*if ?\(hasMasterCb\(\)\)\r?\n[ \t]*mastercb\(mastercb_ptr, new_master\);\r?\n)')
+          s, n = re.subn(render + notify, rb'\2\1', s)
+          if n != 1:
+              print("PATCH DID NOT APPLY: Master.cpp load-master block not found"); sys.exit(1)
+          open(p, 'wb').write(s)
+          print("patched", p)
+          PATCHEOF
+          python3 patch_master.py zynaddsubfx-3.0.3/src/Misc/Master.cpp
       - name: Add extra effects (only if their files are in the repository)
         run: |
           if [ -f add_effects.py ]; then python3 add_effects.py; fi

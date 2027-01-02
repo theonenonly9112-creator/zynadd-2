@@ -1,0 +1,109 @@
+name: ZYNNM memory test (AddressSanitizer)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build pkg-config libfftw3-dev liblo-dev zlib1g-dev
+          curl -fLO https://github.com/michaelrsweet/mxml/releases/download/v2.12/mxml-2.12.tar.gz
+          tar xzf mxml-2.12.tar.gz && cd mxml-2.12
+          ./configure --prefix=/usr/local --disable-shared
+          make libmxml.a
+          sudo cp mxml.h /usr/local/include/
+          sudo cp libmxml.a /usr/local/lib/
+          sudo mkdir -p /usr/local/lib/pkgconfig
+          printf 'Name: mxml\nDescription: Mini-XML\nVersion: 2.12\nLibs: -L/usr/local/lib -lmxml -lpthread\nCflags: -I/usr/local/include\n' | sudo tee /usr/local/lib/pkgconfig/mxml.pc
+      - name: Unpack engine source and remove its network port
+        run: |
+          tar xjf zynaddsubfx-3.0.3-bluegreen-theme.tar.bz2
+          cat > patch_mw.py <<'PATCHEOF'
+          import sys
+          p = sys.argv[1]
+          s = open(p, encoding='utf-8').read()
+          old = """    if(preferrred_port != -1)
+                  server = lo_server_new_with_proto(to_s(preferrred_port).c_str(),
+                                                    LO_UDP, liblo_error_cb);
+              else
+                  server = lo_server_new_with_proto(NULL, LO_UDP, liblo_error_cb);
+          """
+          new = """    (void)preferrred_port;
+              server = NULL; /* ZYNNM XT: no UDP port is opened, so no firewall prompt */
+          """
+          if old not in s:
+              print("PATCH DID NOT APPLY: MiddleWare.cpp server block not found"); sys.exit(1)
+          open(p, 'w', encoding='utf-8').write(s.replace(old, new, 1))
+          print("patched", p)
+          PATCHEOF
+          python3 patch_mw.py zynaddsubfx-3.0.3/src/Misc/MiddleWare.cpp
+          # Crash fix: our plugin never starts the engine's audio-driver layer (Nio),
+          # so loading a saved sound (.xmz) wrote through two empty pointers.
+          cat > patch_nio.py <<'PATCHEOF'
+          import sys
+          p = sys.argv[1]
+          s = open(p, 'rb').read()
+          changed = 0
+          for name in (b'in', b'out'):
+              old = name + b'->setMaster(master);'
+              start = s.find(b'void Nio::masterSwap(Master *master)')
+              at = s.find(old, start)
+              if start < 0 or at < 0:
+                  print("PATCH DID NOT APPLY: Nio::masterSwap not found"); sys.exit(1)
+              s = s[:at] + b'if(' + name + b') ' + s[at:]
+              changed += 1
+          open(p, 'wb').write(s)
+          print("patched", p, changed)
+          PATCHEOF
+          python3 patch_nio.py zynaddsubfx-3.0.3/src/Nio/Nio.cpp
+      - name: Add extra effects (only if their files are in the repository)
+        run: |
+          if [ -f add_effects.py ]; then python3 add_effects.py; fi
+      - name: Build the engine with the memory checker
+        run: |
+          cd zynaddsubfx-3.0.3
+          mkdir build-engine && cd build-engine
+          SAN="-fsanitize=address -fno-omit-frame-pointer -g"
+          cmake .. -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+            -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
+            -DCMAKE_CXX_FLAGS="-include cstdint $SAN" -DCMAKE_C_FLAGS="$SAN" \
+            -DGuiModule=off -DCompileTests=OFF -DPaEnable=OFF -DJackEnable=OFF -DAlsaEnable=OFF -DOssEnable=OFF
+          ninja zynaddsubfx_core zynaddsubfx_nio zynaddsubfx_gui_bridge
+      - name: Build the test program
+        run: |
+          DEFS=$(python3 - <<'DEF_EOF'
+          import json, re
+          cc = json.load(open("zynaddsubfx-3.0.3/build-engine/compile_commands.json"))
+          cmd = next(e["command"] for e in cc if e["file"].endswith("Master.cpp"))
+          print(" ".join(sorted({t for t in cmd.split() if re.fullmatch(r"-D[A-Za-z_0-9]+(=[A-Za-z_0-9]+)?", t)})))
+          DEF_EOF
+          )
+          Z=zynaddsubfx-3.0.3
+          g++ -std=c++14 -include cstdint -fsanitize=address -fno-omit-frame-pointer -g -O1 $DEFS \
+            -I. -I$Z/src -I$Z/build-engine/src -I$Z/rtosc/include -I/usr/local/include \
+            asan_test.cpp ZynEngine.cpp -o zyntest \
+            -Wl,--start-group $(find $Z/build-engine -name '*.a') -Wl,--end-group \
+            -lfftw3 /usr/local/lib/libmxml.a -llo -lz -lpthread -ldl
+      - name: Run the three tests
+        run: |
+          mkdir -p results
+          export ASAN_OPTIONS=detect_leaks=0
+          for MODE in reopen two doubleload; do
+            echo "===== $MODE ====="
+            timeout 900 ./zyntest lfo_test.xmz $MODE > results/$MODE.txt 2>&1
+            echo "exit code $?" >> results/$MODE.txt
+            grep -m1 -A45 "ERROR: AddressSanitizer" results/$MODE.txt || tail -n 8 results/$MODE.txt
+          done
+          cp zyn-asan-log.txt results/ || true
+        shell: bash {0}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: memory-test-results
+          path: results/
